@@ -18,7 +18,7 @@
 </p>
 
 <p align="center">
-  A hardware-agnostic, single-node pipeline for automated discovery, browser rendering, and multilingual classification of illegal websites. It ingests live Certificate Transparency (CT) logs, filters live hosts via async DNS/TCP checks, renders targets through a shared headless Chromium pool (<code>crawl4ai</code>), classifies pages across <code>judol</code>, <code>pinjol</code>, <code>phishing_scam</code>, <code>adult_ilegal</code>, and <code>other_ilegal</code> using FP16 zero-shot NLI (<code>MoritzLaurer/bge-m3-zeroshot-v2.0</code>), and exports deduplicated 20-URL batches with sharded JSON artifacts.
+  A single-node, language-agnostic pipeline for discovering, rendering, and classifying web-abuse domains. It ingests Static/Tiled and RFC 6962 Certificate Transparency (CT) logs, filters candidates through TOML profiles and PaaS-exempt Tranco tiers, renders live hosts in an asset-aborted Chromium pool (<code>crawl4ai</code>) with per-IP concurrency caps, classifies pages across <code>gambling</code>, <code>predatory_loans</code>, <code>phishing_scam</code>, <code>explicit_adult</code>, and <code>other_illegal</code> via FP16 zero-shot NLI (<code>MoritzLaurer/bge-m3-zeroshot-v2.0</code>), and emits structured SQLite, JSONL, CSV, and batch outputs.
 </p>
 
 <p align="center">
@@ -30,23 +30,23 @@
 
 ## Motivation
 
-Server-scale OSINT and threat platforms evaluated in [repo-analysis.html](repo-analysis.html) rely on heavy multi-container stacks (Elasticsearch, Neo4j, Redis, RabbitMQ, MinIO) that overtax single-machine memory and omit deterministic URL canonicalization, Indonesian slang normalization, and compact batch export workflows.
-`domain-sieve` replaces distributed broker overhead, multimodal VLM/OCR pipelines, and external CT daemons with one self-contained Python pipeline optimized for O(1) cross-run deduplication, continuous worker concurrency, and verifiable per-run telemetry.
+Server-scale OSINT and threat platforms evaluated in [repo-analysis.html](repo-analysis.html) rely on heavy multi-container stacks (Elasticsearch, Neo4j, Redis, RabbitMQ, MinIO) that overtax single-machine memory while missing modern Static/Tiled CT logs and deterministic URL canonicalization.
+`domain-sieve` replaces distributed broker overhead and brittle raw-HTTP pre-fetches with one self-contained Python pipeline optimized for zero-network triage, continuous browser concurrency, and verifiable per-run telemetry.
 
 ## Architecture Overview
 
 ```mermaid
 flowchart LR
-    D["1. Discovery (CT Logs, Ring, dnstwist)"] --> S["2. Canon and Store (SQLite WAL, O(1) Set)"]
-    S --> P["3. DNS/TCP Gate and Crawl4AI (14 Workers)"]
-    P --> M["4. Zero-Shot NLI (FP16) and Sharded JSON"]
-    M --> E["5. 20-URL Batch Export and CSV Enricher"]
+    D["1. Discovery (Tiled & Classic CT, NRD, SAN Clusters)"] --> G["2. Profile Gate & Tiered Tranco (O(1) Set)"]
+    G --> P["3. DNS/TCP Gate & Crawl4AI (14 Tabs, Per-IP Cap)"]
+    P --> M["4. Multilingual NLI (FP16) & Sharded JSON"]
+    M --> E["5. JSONL / CSV / Batch Export"]
 ```
 
 ![Evaluation and Throughput Summary](docs/assets/eval_benchmark.png)
 
-Benchmarks above were measured on a single CUDA-enabled machine (15 GiB RAM, 6 GB VRAM RTX 3050, 12-thread AMD Ryzen 5 6600H).
-Details on module boundaries, state transitions, and architectural trade-offs live in [docs/architecture.md](docs/architecture.md) and [docs/decisions.md](docs/decisions.md).
+Throughput and footprint were measured on a single CUDA-enabled machine (15 GiB RAM, 6 GB VRAM RTX 3050, 12-thread AMD Ryzen 5 6600H).
+Details on module boundaries, TOML profiles, and architectural trade-offs live in [docs/architecture.md](docs/architecture.md) and [docs/decisions.md](docs/decisions.md).
 
 ## Quickstart
 
@@ -55,10 +55,10 @@ uv sync
 uv run playwright install chromium
 cp .env.example .env
 
-# Run live discovery, crawling, GPU classification, and interactive Rich dashboard
+# Run live Static/Tiled + RFC 6962 CT discovery, crawling, GPU classification, and Rich UI
 uv run python -m sieve.run
 
-# Export unexported high-confidence hits into 20-URL .txt batches
+# Export high-confidence hits into URL batches, candidates.csv, and hits.jsonl
 uv run python -m sieve.export
 ```
 
@@ -67,8 +67,8 @@ uv run python -m sieve.export
 | Task | Command | Notes |
 | :--- | :--- | :--- |
 | Install | `uv sync && uv run playwright install chromium` | Installs Python dependencies, CUDA PyTorch, and headless Chromium |
-| Run Pipeline | `uv run python -m sieve.run` | Auto-polls Cloudflare CT logs with live Rich terminal UI (`--doh`, `--dnstwist`, `--seed-file`, `--nrd-file`, `--no-ui`) |
-| Test Suite | `uv run pytest tests/ -v` | Runs 48 unit and integration tests covering canonicalization, store dedup, pre-filter, discovery, export, and runner |
-| Classifier Eval | `uv run python -m sieve.eval --backends nli` | Benchmarks local `bge-m3-zeroshot-v2.0` (and optional `jev` with `TYPESAFE_API_KEY`) on `data/eval/benchmark_set.jsonl` |
-| Batch Export | `uv run python -m sieve.export --min-confidence 0.70` | Writes max-20 URL `.txt` files and `candidates.csv` under `data/exports/<YYYY-MM-DD>/` |
-| CSV Enrichment | `uv run python -m sieve.enrich --input data/exports/<YYYY-MM-DD>/candidates.csv` | Appends 140-char Indonesian notes (`note_140_id`) and `mechanism_tag` using `DEEPSEEK_API_KEY` |
+| Run Pipeline | `uv run python -m sieve.run` | Polls Tiled and RFC 6962 CT logs (`--profile`, `--tranco-file`, `--doh`, `--dnstwist`, `--seed-file`, `--nrd-file`, `--no-ui`) |
+| Test Suite | `.venv/bin/pytest tests/ -v` | Runs unit and integration tests covering profiles, Tiled CT, Tiered Tranco, SAN clusters, per-IP caps, and runner |
+| Classifier Eval | `uv run python -m sieve.eval --backends nli` | Benchmarks NLI (and optional `jev`) on the 120-sample multilingual `data/eval/benchmark_set.jsonl` with per-category and per-language F1 |
+| Batch Export | `uv run python -m sieve.export --min-confidence 0.70` | Writes URL `batch_*.txt` files, `candidates.csv`, and `hits.jsonl` under `data/exports/<YYYY-MM-DD>/` |
+| CSV Enrichment | `uv run python -m sieve.enrich --input data/exports/<YYYY-MM-DD>/candidates.csv` | Appends concise `note` summaries and `mechanism_tag` using any OpenAI-compatible `ENRICH_BASE_URL` |

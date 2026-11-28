@@ -1,4 +1,4 @@
-"""A/B evaluation harness comparing classifier backends on labeled benchmark_set.jsonl."""
+"""A/B evaluation harness with per-category and per-language metrics on benchmark_set.jsonl."""
 
 from __future__ import annotations
 
@@ -8,13 +8,20 @@ import json
 import math
 import statistics
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from sieve.classify import ClassificationResult, Classifier, ClassifyInput, build_classifier
-from sieve.config import CATEGORIES, ILLEGAL_CATEGORIES, Settings
-from sieve.store import SieveStore, now_wib_iso
+from sieve.classify import (
+    ClassificationResult,
+    Classifier,
+    ClassifyInput,
+    build_classifier,
+    detect_language_hint,
+)
+from sieve.config import Settings, now_iso
+from sieve.profile import SieveProfile, load_profile
+from sieve.store import SieveStore
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,7 +33,7 @@ class EvalSample:
     title: str
     markdown: str
     label: str
-    is_id_targeted: bool
+    lang: str
     notes: str = ""
 
 
@@ -44,24 +51,32 @@ class EvalMetrics:
     p50_ms: float
     p95_ms: float
     est_cost_usd: float
+    per_category_f1: dict[str, float] = field(default_factory=dict)
+    per_language_f1: dict[str, dict[str, float]] = field(default_factory=dict)
 
 
-def load_benchmark_set(path: Path) -> list[EvalSample]:
-    """Load JSONL evaluation samples."""
+def load_benchmark_set(path: Path, *, profile: SieveProfile | None = None) -> list[EvalSample]:
+    """Load JSONL evaluation samples, normalizing legacy category names via the active profile."""
+    prof = profile or load_profile()
     samples: list[EvalSample] = []
     for line in path.read_text(encoding="utf-8").splitlines():
         stripped = line.strip()
         if not stripped:
             continue
         raw = json.loads(stripped)
+        title = str(raw.get("title", ""))
+        markdown = str(raw["markdown"])
+        lang = str(raw.get("lang") or "").strip().lower()
+        if not lang:
+            lang = detect_language_hint(f"{title}\n{markdown}")
         samples.append(
             EvalSample(
                 sample_id=str(raw["id"]),
                 url=str(raw["url"]),
-                title=str(raw.get("title", "")),
-                markdown=str(raw["markdown"]),
-                label=str(raw["label"]),
-                is_id_targeted=bool(raw.get("is_id_targeted", False)),
+                title=title,
+                markdown=markdown,
+                label=prof.normalize_category(str(raw["label"])),
+                lang=lang,
                 notes=str(raw.get("notes", "")),
             )
         )
@@ -76,31 +91,49 @@ def _percentile(values: list[float], pct: float) -> float:
     return ordered[idx]
 
 
+def _f1_from_counts(tp: int, fp: int, fn: int) -> tuple[float, float, float]:
+    prec = tp / (tp + fp) if (tp + fp) > 0 else 0.0
+    rec = tp / (tp + fn) if (tp + fn) > 0 else 0.0
+    f1 = (2 * prec * rec / (prec + rec)) if (prec + rec) > 0 else 0.0
+    return prec, rec, f1
+
+
 def compute_eval_metrics(
     classifier_id: str,
     samples: list[EvalSample],
     predictions: list[ClassificationResult],
+    *,
+    profile: SieveProfile | None = None,
 ) -> EvalMetrics:
-    """Compute binary illegal-vs-benign precision/recall/F1, macro F1, and latency percentiles."""
+    """Compute binary illegal-vs-benign P/R/F1, macro F1, per-category F1, and per-language F1."""
+    prof = profile or load_profile()
     tp = fp = fn = exact_matches = 0
-    per_cat_tp = {c: 0 for c in CATEGORIES}
-    per_cat_fp = {c: 0 for c in CATEGORIES}
-    per_cat_fn = {c: 0 for c in CATEGORIES}
+    per_cat_tp = {c: 0 for c in prof.categories}
+    per_cat_fp = {c: 0 for c in prof.categories}
+    per_cat_fn = {c: 0 for c in prof.categories}
+    lang_counts: dict[str, dict[str, int]] = {}
     latencies: list[float] = []
     total_cost = 0.0
 
     for sample, pred in zip(samples, predictions, strict=True):
-        gold_illegal = sample.label in ILLEGAL_CATEGORIES
-        pred_illegal = pred.category in ILLEGAL_CATEGORIES
+        gold_illegal = sample.label in prof.illegal_categories
+        pred_illegal = pred.category in prof.illegal_categories
+        lc = lang_counts.setdefault(sample.lang, {"n": 0, "tp": 0, "fp": 0, "fn": 0, "exact": 0})
+        lc["n"] += 1
+
         if gold_illegal and pred_illegal:
             tp += 1
+            lc["tp"] += 1
         elif not gold_illegal and pred_illegal:
             fp += 1
+            lc["fp"] += 1
         elif gold_illegal and not pred_illegal:
             fn += 1
+            lc["fn"] += 1
 
         if sample.label == pred.category:
             exact_matches += 1
+            lc["exact"] += 1
             per_cat_tp[sample.label] = per_cat_tp.get(sample.label, 0) + 1
         else:
             per_cat_fp[pred.category] = per_cat_fp.get(pred.category, 0) + 1
@@ -109,23 +142,29 @@ def compute_eval_metrics(
         latencies.append(pred.latency_ms)
         total_cost += pred.est_cost_usd
 
-    precision = tp / (tp + fp) if (tp + fp) > 0 else 0.0
-    recall = tp / (tp + fn) if (tp + fn) > 0 else 0.0
-    f1 = (2 * precision * recall / (precision + recall)) if (precision + recall) > 0 else 0.0
+    precision, recall, f1 = _f1_from_counts(tp, fp, fn)
     accuracy = exact_matches / len(samples) if samples else 0.0
 
-    cat_f1s: list[float] = []
-    for cat in CATEGORIES:
-        c_tp = per_cat_tp[cat]
-        c_fp = per_cat_fp[cat]
-        c_fn = per_cat_fn[cat]
+    per_category_f1: dict[str, float] = {}
+    for cat in prof.categories:
+        c_tp, c_fp, c_fn = per_cat_tp[cat], per_cat_fp[cat], per_cat_fn[cat]
         if c_tp + c_fp + c_fn == 0:
             continue
-        c_prec = c_tp / (c_tp + c_fp) if (c_tp + c_fp) > 0 else 0.0
-        c_rec = c_tp / (c_tp + c_fn) if (c_tp + c_fn) > 0 else 0.0
-        c_f1 = (2 * c_prec * c_rec / (c_prec + c_rec)) if (c_prec + c_rec) > 0 else 0.0
-        cat_f1s.append(c_f1)
-    macro_f1 = statistics.mean(cat_f1s) if cat_f1s else 0.0
+        _, _, c_f1 = _f1_from_counts(c_tp, c_fp, c_fn)
+        per_category_f1[cat] = round(c_f1, 4)
+
+    macro_f1 = statistics.mean(per_category_f1.values()) if per_category_f1 else 0.0
+
+    per_language_f1: dict[str, dict[str, float]] = {}
+    for lang, counts in sorted(lang_counts.items()):
+        lp, lr, lf1 = _f1_from_counts(counts["tp"], counts["fp"], counts["fn"])
+        per_language_f1[lang] = {
+            "n": counts["n"],
+            "precision": round(lp, 4),
+            "recall": round(lr, 4),
+            "f1": round(lf1, 4),
+            "accuracy": round(counts["exact"] / counts["n"], 4),
+        }
 
     return EvalMetrics(
         classifier_id=classifier_id,
@@ -138,6 +177,8 @@ def compute_eval_metrics(
         p50_ms=round(_percentile(latencies, 50), 2),
         p95_ms=round(_percentile(latencies, 95), 2),
         est_cost_usd=round(total_cost, 6),
+        per_category_f1=per_category_f1,
+        per_language_f1=per_language_f1,
     )
 
 
@@ -146,10 +187,12 @@ def run_ab_eval(
     dataset_path: Path,
     reports_dir: Path,
     classifiers: list[Classifier],
+    profile: SieveProfile | None = None,
     store: SieveStore | None = None,
 ) -> dict[str, Any]:
-    """Evaluate one or more classifiers on benchmark_set.jsonl and write reports."""
-    samples = load_benchmark_set(dataset_path)
+    """Evaluate one or more classifiers on benchmark_set.jsonl and write Markdown/CSV reports."""
+    prof = profile or load_profile()
+    samples = load_benchmark_set(dataset_path, profile=prof)
     inputs = [ClassifyInput(url=s.url, markdown=s.markdown, title=s.title) for s in samples]
     reports_dir.mkdir(parents=True, exist_ok=True)
 
@@ -158,7 +201,7 @@ def run_ab_eval(
 
     for clf in classifiers:
         preds = clf.classify_batch(inputs)
-        metrics = compute_eval_metrics(clf.classifier_id, samples, preds)
+        metrics = compute_eval_metrics(clf.classifier_id, samples, preds, profile=prof)
         all_metrics.append(metrics)
         preds_by_id[clf.classifier_id] = preds
 
@@ -176,15 +219,24 @@ def run_ab_eval(
                     "p50_ms": metrics.p50_ms,
                     "p95_ms": metrics.p95_ms,
                     "est_cost_usd": metrics.est_cost_usd,
+                    "per_category_f1": metrics.per_category_f1,
+                    "per_language_f1": metrics.per_language_f1,
                 },
             )
 
-    stamp = now_wib_iso().replace(":", "-")
+    stamp = now_iso().replace(":", "-")
     disagreements_csv = reports_dir / f"disagreements_{stamp}.csv"
     with disagreements_csv.open("w", newline="", encoding="utf-8") as fh:
         writer = csv.writer(fh)
         clf_ids = [m.classifier_id for m in all_metrics]
-        header = ["id", "url", "gold_label", *[f"{cid}_pred" for cid in clf_ids], *[f"{cid}_conf" for cid in clf_ids]]
+        header = [
+            "id",
+            "lang",
+            "url",
+            "gold_label",
+            *[f"{cid}_pred" for cid in clf_ids],
+            *[f"{cid}_conf" for cid in clf_ids],
+        ]
         writer.writerow(header)
         for idx, sample in enumerate(samples):
             row_preds = [preds_by_id[cid][idx] for cid in clf_ids]
@@ -193,6 +245,7 @@ def run_ab_eval(
                 writer.writerow(
                     [
                         sample.sample_id,
+                        sample.lang,
                         sample.url,
                         sample.label,
                         *[p.category for p in row_preds],
@@ -202,9 +255,11 @@ def run_ab_eval(
 
     report_md = reports_dir / f"ab_report_{stamp}.md"
     lines = [
-        "# Classifier A/B Evaluation Report",
+        "# Classifier Evaluation Report",
         "",
-        f"Dataset: `{dataset_path}` ({len(samples)} samples)",
+        f"Dataset: `{dataset_path}` ({len(samples)} samples) | Profile: `{prof.name}`",
+        "",
+        "## Overall Metrics",
         "",
         "| Classifier | Precision | Recall | Binary F1 | Macro F1 | Accuracy | p50 (ms) | p95 (ms) | Est. Cost (USD) |",
         "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
@@ -214,8 +269,29 @@ def run_ab_eval(
             f"| `{m.classifier_id}` | {m.precision:.4f} | {m.recall:.4f} | {m.f1:.4f} | "
             f"{m.macro_f1:.4f} | {m.accuracy:.4f} | {m.p50_ms:.2f} | {m.p95_ms:.2f} | ${m.est_cost_usd:.6f} |"
         )
-    lines.append("")
-    lines.append(f"Disagreements CSV: `{disagreements_csv}`")
+
+    for m in all_metrics:
+        if m.per_category_f1:
+            lines.extend(["", f"## Per-Category F1 (`{m.classifier_id}`)", "", "| Category | F1 |", "| :--- | ---: |"])
+            for cat, score in m.per_category_f1.items():
+                lines.append(f"| `{cat}` | {score:.4f} |")
+        if m.per_language_f1:
+            lines.extend(
+                [
+                    "",
+                    f"## Per-Language Breakdown (`{m.classifier_id}`)",
+                    "",
+                    "| Lang | Samples | Precision | Recall | Binary F1 | Accuracy |",
+                    "| :--- | ---: | ---: | ---: | ---: | ---: |",
+                ]
+            )
+            for lang, stats in m.per_language_f1.items():
+                lines.append(
+                    f"| `{lang}` | {int(stats['n'])} | {stats['precision']:.4f} | "
+                    f"{stats['recall']:.4f} | {stats['f1']:.4f} | {stats['accuracy']:.4f} |"
+                )
+
+    lines.extend(["", f"Disagreements CSV: `{disagreements_csv}`"])
     report_md.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     return {
@@ -227,6 +303,7 @@ def run_ab_eval(
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Run A/B classifier evaluation")
+    parser.add_argument("--profile", default=None, help="Profile name or .toml path")
     parser.add_argument(
         "--dataset",
         type=Path,
@@ -242,7 +319,7 @@ def main(argv: list[str] | None = None) -> None:
     )
     args = parser.parse_args(argv)
 
-    settings = Settings.from_env()
+    settings = Settings.from_env(profile_name=args.profile)
     classifiers: list[Classifier] = []
     for backend in args.backends:
         if backend == "jev" and not settings.typesafe_api_key:
@@ -250,6 +327,7 @@ def main(argv: list[str] | None = None) -> None:
         classifiers.append(
             build_classifier(
                 backend,
+                profile=settings.profile,
                 nli_model_id=settings.nli_model_id,
                 nli_batch_size=settings.nli_batch_size,
                 typesafe_api_key=settings.typesafe_api_key,
@@ -257,11 +335,12 @@ def main(argv: list[str] | None = None) -> None:
             )
         )
 
-    with SieveStore(settings.db_path) as store:
+    with SieveStore(settings.db_path, category_aliases=settings.profile.category_aliases) as store:
         result = run_ab_eval(
             dataset_path=args.dataset,
             reports_dir=settings.eval_dir / "reports",
             classifiers=classifiers,
+            profile=settings.profile,
             store=store,
         )
     print(f"Report written to {result['report_md']}")

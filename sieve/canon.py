@@ -8,7 +8,7 @@ import re
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
-MAX_URL_LENGTH = 300
+MAX_URL_LENGTH = 2048
 _WHITESPACE_RE = re.compile(r"\s")
 _HOST_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 
@@ -23,22 +23,19 @@ class CanonResult:
     canonical_key: str
     canonical_hash: str
     fetch_url: str
-    submit_url: str
+    canonical_url: str
 
 
 def _is_ip_literal(host: str) -> bool:
-    candidate = host.strip("[]")
     try:
-        ipaddress.ip_address(candidate)
+        ipaddress.ip_address(host.strip("[]"))
         return True
     except ValueError:
         return False
 
 
 def _is_valid_hostname(host: str) -> bool:
-    if not host or host == "localhost" or host.endswith(".localhost"):
-        return False
-    if _is_ip_literal(host):
+    if not host or host == "localhost" or host.endswith(".localhost") or _is_ip_literal(host):
         return False
     try:
         ascii_host = host.encode("idna").decode("ascii").lower()
@@ -49,23 +46,20 @@ def _is_valid_hostname(host: str) -> bool:
     labels = ascii_host.split(".")
     if any(not _HOST_LABEL_RE.match(label) for label in labels):
         return False
-    if labels[-1].isdigit():
-        return False
-    return True
+    return not labels[-1].isdigit()
 
 
-def validate_and_canonicalize(raw_url: str) -> CanonResult | None:
-    """Validate URL constraints and compute the exact canonical key.
+def validate_and_canonicalize(raw_url: str, *, max_length: int = MAX_URL_LENGTH) -> CanonResult | None:
+    """Validate URL constraints and compute the canonical key.
 
-    Returns None if the URL violates any constraint:
-    - Non-empty string with length <= 300 and no whitespace/control chars
-    - Scheme http:// or https:// (or bare domain/path without scheme)
-    - No port, no user:pass@, no raw IP/IPv6, no localhost
+    Returns None when the URL is empty, longer than `max_length`, contains whitespace or control
+    characters, uses a scheme other than http/https, or carries a port, credentials, an IP literal,
+    or localhost.
     """
     if not isinstance(raw_url, str):
         return None
     cleaned = raw_url.strip()
-    if not cleaned or len(cleaned) > MAX_URL_LENGTH:
+    if not cleaned or len(cleaned) > max_length:
         return None
     if _WHITESPACE_RE.search(cleaned) or any(ord(ch) < 32 for ch in cleaned):
         return None
@@ -84,34 +78,24 @@ def validate_and_canonicalize(raw_url: str) -> CanonResult | None:
 
     try:
         parsed = urlsplit(to_parse)
+        port = parsed.port
     except ValueError:
         return None
 
-    if "@" in parsed.netloc or parsed.username is not None or parsed.password is not None:
-        return None
-    if ":" in parsed.netloc:
-        return None
-
-    try:
-        if parsed.port is not None:
-            return None
-    except ValueError:
+    if "@" in parsed.netloc or ":" in parsed.netloc or port is not None:
         return None
 
     raw_host = (parsed.hostname or "").rstrip(".").lower()
     if not _is_valid_hostname(raw_host):
         return None
-
     canon_host = raw_host[4:] if raw_host.startswith("www.") else raw_host
     if not _is_valid_hostname(canon_host):
         return None
 
     path = parsed.path.rstrip("/")
     canonical_key = f"{canon_host}{path}" if path else canon_host
-    canonical_hash = hashlib.sha256(canonical_key.encode("utf-8")).hexdigest()
-    fetch_url = f"{scheme}://{raw_host}{path}"
-    submit_url = f"{scheme}://{canonical_key}"
-    if len(submit_url) > MAX_URL_LENGTH:
+    canonical_url = f"{scheme}://{canonical_key}"
+    if len(canonical_url) > max_length:
         return None
 
     return CanonResult(
@@ -119,7 +103,7 @@ def validate_and_canonicalize(raw_url: str) -> CanonResult | None:
         scheme=scheme,
         host=canon_host,
         canonical_key=canonical_key,
-        canonical_hash=canonical_hash,
-        fetch_url=fetch_url,
-        submit_url=submit_url,
+        canonical_hash=hashlib.sha256(canonical_key.encode("utf-8")).hexdigest(),
+        fetch_url=f"{scheme}://{raw_host}{path}",
+        canonical_url=canonical_url,
     )

@@ -1,4 +1,4 @@
-"""Out-of-band DeepSeek Uncensored enricher for exported candidates.csv."""
+"""Out-of-band OpenAI-compatible LLM enricher for exported candidates.csv."""
 
 from __future__ import annotations
 
@@ -11,14 +11,13 @@ from typing import Any
 
 import httpx
 
-from sieve.config import Settings
-from sieve.store import now_wib_iso
+from sieve.config import Settings, now_iso
 
 logger = logging.getLogger(__name__)
-MAX_NOTE_CHARS = 140
+DEFAULT_MAX_NOTE_CHARS = 140
 
 
-def _truncate_note(text: str, max_chars: int = MAX_NOTE_CHARS) -> str:
+def _truncate_note(text: str, max_chars: int = DEFAULT_MAX_NOTE_CHARS) -> str:
     clean = " ".join(text.strip().split())
     if len(clean) <= max_chars:
         return clean
@@ -33,12 +32,14 @@ def enrich_candidates_csv(
     audit_log_path: Path,
     base_url: str,
     api_key: str,
-    model: str = "deepseek-uncensored",
+    model: str,
+    summary_lang: str = "English",
+    max_note_chars: int = DEFAULT_MAX_NOTE_CHARS,
     transport: httpx.BaseTransport | None = None,
 ) -> int:
-    """Enrich exported candidates with 140-char Indonesian notes and mechanism tags."""
-    if not api_key:
-        raise ValueError("DEEPSEEK_API_KEY is required for sieve.enrich")
+    """Enrich exported candidates with concise evidence notes and mechanism tags."""
+    if not api_key or not base_url or not model:
+        raise ValueError("ENRICH_BASE_URL, ENRICH_API_KEY, and ENRICH_MODEL are required for sieve.enrich")
 
     rows = list(csv.DictReader(candidates_csv.open("r", encoding="utf-8")))
     output_csv.parent.mkdir(parents=True, exist_ok=True)
@@ -62,11 +63,13 @@ def enrich_candidates_csv(
                     artifact_data = json.loads(artifact_file.read_text(encoding="utf-8"))
                     snippet = f"{artifact_data.get('title', '')}\n{artifact_data.get('markdown', '')}"[:1200]
 
+            target_url = row.get("url") or row.get("submit_url") or ""
             prompt = (
-                "Berikan ringkasan bukti maksimal 140 karakter dalam Bahasa Indonesia untuk laporan pemblokiran situs ilegal, "
-                "serta tag mekanisme singkat (contoh: slot_gacor, qris_depo, pinjol_ilegal, phishing_login).\n"
-                f"URL: {row.get('submit_url')}\nKategori: {row.get('category')}\nCuplikan:\n{snippet}\n"
-                'Balas JSON: {"note_id": "...", "mechanism_tag": "..."}'
+                f"Write a concise evidence summary in {summary_lang} (maximum {max_note_chars} characters) "
+                "for an abuse-triage report, plus a short snake_case mechanism_tag "
+                "(e.g. online_slot_casino, unregulated_loan, credential_phishing, explicit_escort).\n"
+                f"URL: {target_url}\nCategory: {row.get('category')}\nExcerpt:\n{snippet}\n"
+                'Respond with JSON only: {"note": "...", "mechanism_tag": "..."}'
             )
             resp = client.post(
                 "/chat/completions",
@@ -81,30 +84,24 @@ def enrich_candidates_csv(
             body = resp.json()
             raw_content = str(body["choices"][0]["message"]["content"]).strip()
 
-            note_id = ""
+            note = ""
             mechanism_tag = row.get("category", "")
             try:
                 parsed = json.loads(raw_content)
-                note_id = _truncate_note(str(parsed.get("note_id", "")))
+                note = _truncate_note(str(parsed.get("note", "")), max_chars=max_note_chars)
                 mechanism_tag = str(parsed.get("mechanism_tag", mechanism_tag)).strip()
             except json.JSONDecodeError:
-                note_id = _truncate_note(raw_content)
+                note = _truncate_note(raw_content, max_chars=max_note_chars)
 
-            enriched_rows.append(
-                {
-                    **row,
-                    "note_140_id": note_id,
-                    "mechanism_tag": mechanism_tag,
-                }
-            )
+            enriched_rows.append({**row, "note": note, "mechanism_tag": mechanism_tag})
             with audit_log_path.open("a", encoding="utf-8") as log_fh:
                 log_fh.write(
                     json.dumps(
                         {
-                            "timestamp": now_wib_iso(),
+                            "timestamp": now_iso(),
                             "canonical_key": row.get("canonical_key"),
                             "model": model,
-                            "note_140_id": note_id,
+                            "note": note,
                             "mechanism_tag": mechanism_tag,
                         },
                         ensure_ascii=False,
@@ -116,15 +113,15 @@ def enrich_candidates_csv(
 
     fieldnames = [
         "canonical_key",
-        "submit_url",
+        "url",
         "category",
-        "is_id_targeted",
+        "target_match",
         "confidence",
         "classifier_id",
         "source",
         "export_batch",
         "artifact_path",
-        "note_140_id",
+        "note",
         "mechanism_tag",
     ]
     with output_csv.open("w", newline="", encoding="utf-8") as out_fh:
@@ -137,9 +134,11 @@ def enrich_candidates_csv(
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="Enrich candidates.csv using DeepSeek Uncensored")
+    parser = argparse.ArgumentParser(description="Enrich candidates.csv using an OpenAI-compatible LLM")
     parser.add_argument("--input", type=Path, required=True, help="Path to candidates.csv")
     parser.add_argument("--output", type=Path, default=None, help="Path to enriched_candidates.csv")
+    parser.add_argument("--lang", default="English", help="Language for generated summary notes")
+    parser.add_argument("--max-chars", type=int, default=DEFAULT_MAX_NOTE_CHARS)
     args = parser.parse_args(argv)
 
     settings = Settings.from_env()
@@ -150,9 +149,11 @@ def main(argv: list[str] | None = None) -> None:
         scraped_root=settings.scraped_dir,
         output_csv=out_csv,
         audit_log_path=audit_log,
-        base_url=settings.deepseek_base_url,
-        api_key=settings.deepseek_api_key,
-        model=settings.deepseek_model,
+        base_url=settings.enrich_base_url,
+        api_key=settings.enrich_api_key,
+        model=settings.enrich_model,
+        summary_lang=args.lang,
+        max_note_chars=args.max_chars,
     )
     print(f"Enriched {count} candidate(s) -> {out_csv}")
 

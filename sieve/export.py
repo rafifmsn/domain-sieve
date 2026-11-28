@@ -1,17 +1,17 @@
-"""Batch exporter producing 20-URL .txt submission files and candidates.csv."""
+"""Generic batch exporter producing URL list batches, candidates.csv, and hits.jsonl."""
 
 from __future__ import annotations
 
 import argparse
 import csv
-from datetime import datetime
+import json
 from pathlib import Path
 
 from sieve.canon import validate_and_canonicalize
-from sieve.config import WIB, Settings
+from sieve.config import Settings, utc_date
 from sieve.store import SieveStore, UrlRecord
 
-MAX_LINKS_PER_BATCH = 20
+DEFAULT_BATCH_SIZE = 20
 
 
 def export_batches(
@@ -19,25 +19,24 @@ def export_batches(
     *,
     exports_root: Path,
     min_confidence: float = 0.70,
-    batch_size: int = MAX_LINKS_PER_BATCH,
+    batch_size: int = DEFAULT_BATCH_SIZE,
     run_date: str | None = None,
 ) -> dict[str, object]:
-    """Export unexported high-confidence hits into 20-URL .txt files + candidates.csv."""
-    if batch_size < 1 or batch_size > MAX_LINKS_PER_BATCH:
-        raise ValueError(f"batch_size must be between 1 and {MAX_LINKS_PER_BATCH}")
+    """Export unexported high-confidence hits into URL batches, candidates.csv, and hits.jsonl."""
+    if batch_size < 1:
+        raise ValueError("batch_size must be >= 1")
 
-    date_part = run_date or datetime.now(WIB).strftime("%Y-%m-%d")
+    date_part = run_date or utc_date()
     out_dir = exports_root / date_part
     out_dir.mkdir(parents=True, exist_ok=True)
 
     candidates = store.get_export_candidates(min_confidence=min_confidence)
     valid_records: list[tuple[UrlRecord, str]] = []
     for rec in candidates:
-        # Strict re-validation of 300-char / no-IP / no-port / scheme constraints
         canon = validate_and_canonicalize(rec.raw_url)
         if canon is None or canon.canonical_key != rec.canonical_key:
             continue
-        valid_records.append((rec, canon.submit_url))
+        valid_records.append((rec, canon.canonical_url))
 
     if not valid_records:
         return {
@@ -45,6 +44,7 @@ def export_batches(
             "batches": [],
             "exported_count": 0,
             "candidates_csv": None,
+            "hits_jsonl": None,
         }
 
     existing_batches = sorted(out_dir.glob("batch_*.txt"))
@@ -59,14 +59,11 @@ def export_batches(
         batch_path = out_dir / batch_name
         batch_rel = f"{date_part}/{batch_name}"
 
-        batch_path.write_text(
-            "\n".join(submit_url for _, submit_url in chunk) + "\n",
-            encoding="utf-8",
-        )
+        batch_path.write_text("\n".join(url for _, url in chunk) + "\n", encoding="utf-8")
         store.mark_exported([rec.canonical_key for rec, _ in chunk], batch_rel)
         batch_files.append(str(batch_path))
-        for rec, submit_url in chunk:
-            exported_rows.append((rec, submit_url, batch_rel))
+        for rec, url in chunk:
+            exported_rows.append((rec, url, batch_rel))
 
     csv_path = out_dir / "candidates.csv"
     write_header = not csv_path.exists()
@@ -76,9 +73,9 @@ def export_batches(
             writer.writerow(
                 [
                     "canonical_key",
-                    "submit_url",
+                    "url",
                     "category",
-                    "is_id_targeted",
+                    "target_match",
                     "confidence",
                     "classifier_id",
                     "source",
@@ -86,13 +83,13 @@ def export_batches(
                     "artifact_path",
                 ]
             )
-        for rec, submit_url, batch_rel in exported_rows:
+        for rec, url, batch_rel in exported_rows:
             writer.writerow(
                 [
                     rec.canonical_key,
-                    submit_url,
+                    url,
                     rec.category or "",
-                    rec.is_id_targeted or 0,
+                    rec.target_match or 0,
                     f"{rec.confidence:.4f}" if rec.confidence is not None else "",
                     rec.classifier_id or "",
                     rec.source,
@@ -101,22 +98,44 @@ def export_batches(
                 ]
             )
 
+    jsonl_path = out_dir / "hits.jsonl"
+    with jsonl_path.open("a", encoding="utf-8") as jfh:
+        for rec, url, batch_rel in exported_rows:
+            jfh.write(
+                json.dumps(
+                    {
+                        "canonical_key": rec.canonical_key,
+                        "url": url,
+                        "category": rec.category,
+                        "target_match": bool(rec.target_match),
+                        "confidence": rec.confidence,
+                        "classifier_id": rec.classifier_id,
+                        "source": rec.source,
+                        "export_batch": batch_rel,
+                        "artifact_path": rec.artifact_path,
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n"
+            )
+
     return {
         "export_dir": str(out_dir),
         "batches": batch_files,
         "exported_count": len(exported_rows),
         "candidates_csv": str(csv_path),
+        "hits_jsonl": str(jsonl_path),
     }
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="Export 20-URL submission batches")
+    parser = argparse.ArgumentParser(description="Export classified URL batches, CSV, and JSONL")
     parser.add_argument("--min-confidence", type=float, default=0.70)
-    parser.add_argument("--batch-size", type=int, default=MAX_LINKS_PER_BATCH)
+    parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE)
     args = parser.parse_args(argv)
 
     settings = Settings.from_env()
-    with SieveStore(settings.db_path) as store:
+    with SieveStore(settings.db_path, category_aliases=settings.profile.category_aliases) as store:
         result = export_batches(
             store,
             exports_root=settings.exports_dir,

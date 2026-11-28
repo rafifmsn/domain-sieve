@@ -7,14 +7,13 @@ import os
 import statistics
 import time
 from collections import deque
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 import psutil
 
-from sieve.config import WIB
-from sieve.store import SieveStore, now_wib_iso
+from sieve.config import now_iso, utc_date
+from sieve.store import SieveStore
 
 
 def build_artifact_relpath(
@@ -24,10 +23,9 @@ def build_artifact_relpath(
     run_date: str | None = None,
 ) -> Path:
     """Compute sharded relative path: <YYYY-MM-DD>/<category>/<hash[:2]>/<canonical_hash>.json."""
-    date_part = run_date or datetime.now(WIB).strftime("%Y-%m-%d")
+    date_part = run_date or utc_date()
     safe_category = category.strip().lower() or "error"
-    prefix = canonical_hash[:2]
-    return Path(date_part) / safe_category / prefix / f"{canonical_hash}.json"
+    return Path(date_part) / safe_category / canonical_hash[:2] / f"{canonical_hash}.json"
 
 
 def write_sharded_artifact(
@@ -42,7 +40,8 @@ def write_sharded_artifact(
     title: str,
     markdown: str,
     category: str,
-    is_id_targeted: bool,
+    target_match: bool,
+    detected_lang: str,
     confidence: float,
     classifier_id: str,
     latency_ms: float,
@@ -66,11 +65,12 @@ def write_sharded_artifact(
         "title": title,
         "markdown": markdown,
         "category": category,
-        "is_id_targeted": is_id_targeted,
+        "target_match": target_match,
+        "detected_lang": detected_lang,
         "confidence": round(confidence, 6),
         "classifier_id": classifier_id,
         "latency_ms": round(latency_ms, 2),
-        "recorded_at": now_wib_iso(),
+        "recorded_at": now_iso(),
     }
     full_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     return relpath
@@ -96,7 +96,7 @@ class RunMetricsTracker:
         self.classifier_id = classifier_id
         self.store = store
         self._start_mono = time.monotonic()
-        date_part = run_date or datetime.now(WIB).strftime("%Y-%m-%d")
+        date_part = run_date or utc_date()
         self.run_dir = runs_dir / date_part / run_id
         self.run_dir.mkdir(parents=True, exist_ok=True)
         self.metrics_path = self.run_dir / "metrics.jsonl"
@@ -106,6 +106,7 @@ class RunMetricsTracker:
             "ct_scanned": 0,
             "discovered": 0,
             "deduped": 0,
+            "san_promoted": 0,
             "dns_checked": 0,
             "dns_passed": 0,
             "dead": 0,
@@ -147,7 +148,8 @@ class RunMetricsTracker:
         *,
         canonical_key: str,
         category: str,
-        is_id_targeted: bool,
+        target_match: bool,
+        detected_lang: str,
         confidence: float,
     ) -> None:
         self.category_counts[category] = self.category_counts.get(category, 0) + 1
@@ -155,9 +157,10 @@ class RunMetricsTracker:
         if category != "benign":
             self.recent_hits.appendleft(
                 {
-                    "time": datetime.now(WIB).strftime("%H:%M:%S"),
+                    "time": now_iso()[11:19],
                     "category": category,
-                    "is_id": is_id_targeted,
+                    "target_match": target_match,
+                    "lang": detected_lang,
                     "confidence": round(confidence, 3),
                     "key": canonical_key,
                 }
@@ -173,7 +176,7 @@ class RunMetricsTracker:
         self.inc("errors")
         self.last_error = f"[{stage}] {target}: {message[:80]}"
         entry = {
-            "timestamp": now_wib_iso(),
+            "timestamp": now_iso(),
             "run_id": self.run_id,
             "stage": stage,
             "target": target,
@@ -190,7 +193,7 @@ class RunMetricsTracker:
         rss_mb = self._process.memory_info().rss / (1024 * 1024)
 
         snap = {
-            "timestamp": now_wib_iso(),
+            "timestamp": now_iso(),
             "run_id": self.run_id,
             "elapsed_s": round(elapsed_s, 2),
             "counts": dict(self.counts),

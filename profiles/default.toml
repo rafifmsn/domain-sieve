@@ -1,0 +1,189 @@
+# Global, language-agnostic triage profile.
+# Regional overlays (see id.toml) declare `extends = "default"` and override or extend these keys.
+
+name = "default"
+
+categories = [
+  "gambling",
+  "predatory_loans",
+  "phishing_scam",
+  "explicit_adult",
+  "other_illegal",
+  "benign",
+]
+
+illegal_categories = [
+  "gambling",
+  "predatory_loans",
+  "phishing_scam",
+  "explicit_adult",
+  "other_illegal",
+]
+
+# Legacy names from earlier schema versions, remapped on store open and dataset load.
+[category_aliases]
+judol = "gambling"
+pinjol = "predatory_loans"
+adult_ilegal = "explicit_adult"
+other_ilegal = "other_illegal"
+
+# English NLI hypotheses; bge-m3-zeroshot-v2.0 scores them cross-lingually against any page language.
+[hypotheses]
+gambling = "This webpage operates online gambling, slot games, casino betting, sportsbook wagering, or lottery games for real money."
+predatory_loans = "This webpage offers unregulated online cash loans, payday lending, or instant credit with no verification."
+phishing_scam = "This webpage performs account verification phishing, credential theft, crypto wallet draining, or an advance-fee giveaway scam."
+explicit_adult = "This webpage distributes explicit pornography, sex videos, live sex webcams, or paid escort booking."
+other_illegal = "This webpage sells controlled drugs without a prescription, counterfeit documents or IDs, stolen accounts, or carding data."
+benign = "This webpage is a legitimate news article, government advisory, encyclopedia, academic paper, technical documentation, licensed business, retail store, blog, or parked domain."
+
+[discovery]
+suspicious_tlds = [
+  "xyz", "vip", "site", "top", "click", "icu", "live", "bet", "casino", "win",
+  "club", "fun", "online", "store", "shop", "pro", "cfd", "sbs", "cyou", "buzz",
+  "lat", "asia", "pw", "cc", "ws", "bid", "loan", "men", "date", "stream",
+  "download", "racing", "review", "party", "trade", "webcam", "porn", "sex",
+  "adult", "xxx", "tube", "cam", "gdn", "mom", "rest", "uno", "ink", "lol",
+  "pics", "bond", "quest", "poker", "game", "games", "lotto", "credit", "cash",
+]
+
+benign_tld_suffixes = [
+  ".gov", ".mil", ".edu", ".int",
+  ".gov.uk", ".ac.uk", ".nhs.uk", ".gov.au", ".edu.au", ".gc.ca",
+  ".gov.br", ".edu.br", ".gob.mx", ".edu.mx", ".gob.es", ".gob.ar", ".gov.co",
+  ".gouv.fr", ".bund.de", ".gov.it", ".gov.pl", ".gov.ru", ".gov.tr", ".edu.tr",
+  ".gov.cn", ".edu.cn", ".go.jp", ".ac.jp", ".go.kr", ".ac.kr", ".gov.in", ".ac.in",
+  ".gov.vn", ".edu.vn", ".go.th", ".ac.th", ".gov.sa", ".gov.ae", ".gov.ph",
+  ".gov.my", ".edu.my", ".gov.sg", ".edu.sg", ".go.id", ".ac.id", ".sch.id",
+  ".aws.dev", ".azure.us", ".internal", ".local", ".arpa",
+]
+
+# First-label infrastructure hosts emitted in bulk by cPanel AutoSSL and mail stacks.
+infra_subdomains = [
+  "mail", "webmail", "autodiscover", "autoconfig", "cpanel", "whm", "webdisk",
+  "cpcalendars", "cpcontacts", "smtp", "imap", "pop", "pop3", "mx", "ns1", "ns2",
+  "ns3", "ns4", "ftp", "sftp", "vpn", "remote", "owa", "exchange", "lyncdiscover",
+  "sip", "enterpriseregistration", "enterpriseenrollment", "_dmarc", "localhost",
+]
+
+# Shared hosting/PaaS roots: subdomains are tenant-controlled, so rank lists never suppress them.
+paas_exempt_roots = [
+  "pages.dev", "workers.dev", "blogspot.com", "wordpress.com", "github.io",
+  "gitlab.io", "vercel.app", "netlify.app", "firebaseapp.com", "web.app",
+  "herokuapp.com", "azurewebsites.net", "s3.amazonaws.com", "r2.dev",
+  "trycloudflare.com", "fly.dev", "onrender.com", "railway.app", "webflow.io",
+  "wixsite.com", "godaddysites.com", "myshopify.com", "weebly.com", "glitch.me",
+  "replit.app", "surge.sh", "framer.website", "carrd.co", "000webhostapp.com",
+  "translate.goog", "sites.google.com", "notion.site",
+]
+
+benign_root_domains = [
+  "google.com", "googleapis.com", "gstatic.com", "googleusercontent.com",
+  "microsoft.com", "microsoftonline.com", "office.com", "office365.com", "live.com",
+  "outlook.com", "microsoft-int.com", "apple.com", "icloud.com", "amazon.com",
+  "amazonaws.com", "cloudfront.net", "cloudflare.com", "cloudflare-dns.com",
+  "cloudflarestorage.com", "akamaized.net", "fastly.net", "github.com",
+  "githubusercontent.com", "facebook.com", "instagram.com", "youtube.com",
+  "youtu.be", "tiktok.com", "twitter.com", "x.com", "whatsapp.com", "t.me",
+  "telegram.org", "wikipedia.org", "linkedin.com", "mozilla.org", "w3.org",
+  "iana.org", "ietf.org", "pypi.org", "npmjs.com", "docker.com", "reddit.com",
+  "stackoverflow.com", "medium.com", "substack.com", "wordpress.org", "bbc.com",
+  "bbc.co.uk", "reuters.com", "apnews.com", "nytimes.com", "theguardian.com",
+  "sfdc.net", "salesforce.com", "zendesk.com", "hcaptcha.com", "hcaptchastatus.com",
+  "recaptcha.net", "threads.com", "threads.net", "wa.me", "discord.com",
+  "discord.gg", "line.me", "pinterest.com", "vimeo.com", "twitch.tv",
+  "paypal.com", "netflix.com", "coinbase.com", "binance.com", "docusign.com",
+  "docusign.net", "wetransfer.com", "dropbox.com", "adobe.com", "zoom.us",
+]
+
+# Substring tokens matched against hostnames (CT SANs arrive as ASCII/punycode).
+suspect_tokens = [
+  # Gambling: English and global brands
+  "slot", "casino", "poker", "jackpot", "sportsbook", "betting", "wagering",
+  "gamble", "gambling", "freespin", "bookie", "lotto", "lottery", "keno", "bingo",
+  "roulette", "blackjack", "baccarat", "sicbo", "1xbet", "betway", "bet365",
+  "roobet", "rollbit", "stake-", "pragmatic", "spadegaming", "pgslot", "ufabet",
+  "sagame", "sbobet", "joker123", "megaways",
+  # Gambling: Spanish, Portuguese, French, Italian, German, Polish
+  "apuestas", "tragamonedas", "tragaperras", "cassino", "apostas", "ruleta",
+  "roleta", "jogodobicho", "quiniela", "parissportifs", "casinoenligne",
+  "scommesse", "casinoonline", "sportwetten", "spielothek", "onlinecasino",
+  "kasyno", "zaklady", "bukmacher",
+  # Gambling: Russian, Turkish, Vietnamese, Thai, Chinese, Japanese, Hindi, Filipino (romanized)
+  "kazino", "stavki", "vulkan", "azino", "bukmeker", "igrovye", "avtomaty",
+  "bahis", "denemebonusu", "bonusu", "nhacai", "xoso", "taixiu", "nohu",
+  "danhbai", "cacuoc", "huay", "lottovip", "bocai", "caipiao", "duchang",
+  "kajino", "satta", "matka", "sabong",
+  # Gambling: Indonesian and Malay
+  "gacor", "maxwin", "togel", "toto", "judi", "judol", "kasino", "scatter",
+  "zeus", "olympus", "mahjong", "spaceman", "pgsoft", "habanero", "idnplay",
+  "idnpoker", "pkvgames", "bandar", "parlay", "mixparlay", "dominoqq", "bandarq",
+  "ceme", "qiuqiu", "sabung", "taruhan", "rungkad", "depo", "cuan", "hoki",
+  "prediksi", "syair", "keluaran", "livedraw", "nawala", "alternatif", "bonanza",
+  # Predatory loans
+  "payday", "cashadvance", "fastcash", "instantloan", "microloan", "quickloan",
+  "cashloan", "nocreditcheck", "badcreditloan", "prestamo", "emprestimo",
+  "dinheirorapido", "creditofacil", "pretrapide", "pretsansjustificatif",
+  "sofortkredit", "ohneschufa", "prestitoveloce", "pozyczka", "chwilowka", "zaim",
+  "mikrozaim", "dengisrazu", "vaytien", "vaynhanh", "acilnakit", "daikuan",
+  "pinjol", "pinjam", "pinjaman", "kredit", "tunai", "duit", "angsuran",
+  "talangan", "gadai", "uangcepat", "danacepat", "danakilat", "galbay",
+  # Phishing, brand impersonation, crypto drainers
+  "phish", "verify", "verification", "verifikasi", "verificacion", "verificacao",
+  "signin", "logon", "suspend", "unlock", "recovery", "claim", "giveaway",
+  "airdrop", "seedphrase", "metamask", "walletconnect", "trustwallet",
+  "secure-update", "billing-update", "account-alert", "confirm-identity",
+  "desbloquear", "resgatar", "premios", "podtverdit", "vosstanovit", "undian",
+  "hadiah", "helpdesk", "paypal", "appleid", "netflix", "office365", "coinbase",
+  "binance", "docusign", "wetransfer",
+  # Explicit adult and escort
+  "porn", "porno", "pornografi", "pornografia", "hentai", "nsfw", "adult",
+  "18plus", "erotic", "erotica", "escort", "acompanhantes", "putaria", "novinha",
+  "chaturbate", "camgirl", "livecam", "sexcam", "milf", "javsub", "xnxx",
+  "xvideos", "xhamster", "viral18", "bokep", "openbo", "simontok", "nekopoi",
+  "seks", "pornohub",
+  # Controlled drugs, counterfeit documents, cybercrime
+  "pharma", "noprescription", "buyxanax", "alprazolam", "oxycodone", "steroids",
+  "fakeid", "counterfeit", "stealer", "carding", "cvvdump", "banklog", "fullz",
+  "cracked", "combolist", "obatkeras", "aborsi", "narkoba", "ijazahpalsu",
+  "dokumenpalsu",
+]
+
+# Short tokens only matched between label/hyphen/digit boundaries to avoid substring noise.
+bounded_tokens = [
+  "bo", "jp", "wd", "rtp", "bet", "win", "vip", "sex", "xxx", "jav", "cam",
+  "amp", "apk", "cvv", "cc", "rx", "pix", "lode", "4d",
+]
+
+[content]
+# Registrar parking, sale, and placeholder pages across common registrar languages.
+parked_markers = [
+  "is for sale", "domain is for sale", "buy this domain", "domain parking",
+  "parked free", "sedo domain", "sedoparking", "bodis", "dan.com",
+  "this store is unavailable", "connection timed out",
+  "web server is returning an unknown error", "just a moment...",
+  "attention required! | cloudflare", "404 not found", "page not found",
+  "welcome to nginx", "apache2 ubuntu default page", "it works!",
+  "this domain may be for sale", "website coming soon", "under construction",
+  "este dominio está a la venta", "dominio en venta", "este domínio está à venda",
+  "domínio à venda", "ce domaine est à vendre", "nom de domaine à vendre",
+  "diese domain steht zum verkauf", "domain kaufen", "questo dominio è in vendita",
+  "ta domena jest na sprzedaż", "домен продается", "домен продаётся",
+  "bu alan adı satılıktır", "tên miền này đang được bán", "โดเมนนี้ขาย",
+  "此域名出售", "该域名正在出售", "このドメインは販売中", "هذا النطاق للبيع",
+  "domain ini dijual",
+]
+
+stub_titles = [
+  "redirecting...", "redirecting", "not found", "error 424", "403 forbidden",
+  "access denied", "loading...", "index of /",
+]
+
+[network]
+sinkhole_ips = ["127.0.0.1", "0.0.0.0"]
+blockpage_hosts = []
+blockpage_text_markers = []
+target_tlds = []
+target_patterns = []
+
+[text_normalizers]
+slang = []

@@ -2,57 +2,44 @@
 
 Record of production design choices and rejected alternatives for `domain-sieve`.
 
-## Scope & Language Handling
+## Scope, Profiles & Language Agnosticism
 
-- **Multilingual illegal scope with Indonesian priority tagging:**
-  Illegal websites routinely rotate across `.com`, `.xyz`, `.vip`, `.site`, and `.bet` domains while mixing Indonesian, English, and global copy.
-  `NliClassifier` (`MoritzLaurer/bge-m3-zeroshot-v2.0`) classifies pages across 100+ languages while `detect_indonesian_targeting` sets `is_id_targeted` (checking `.id` TLDs, Indonesian payment rails such as QRIS/GoPay/OVO/DANA/BCA/BRI/Mandiri, `+62` contacts, and Indonesian copy) so `sieve.export` prioritizes Indonesian-targeted sites first.
-- **Targeted slang normalization over bulk dictionary rewriting:**
-  Evaluating `_SLANG_REPLACEMENTS` on `data/eval/benchmark_set.jsonl` showed that rewriting standard dictionary words or injecting English tokens into Indonesian text degrades NLI `Macro F1`.
-  Normalization is therefore restricted to obfuscated leetspeak (`jud0l`, `g4c0r`, `b0kep`) and local jargon (`rungkad`, `nawala`, `galbay`, `open bo`, `vcs`), using pure Indonesian expansions.
+- **Profile-driven taxonomy and regional overlays (`profiles/*.toml`):**
+  Hardcoding one country's sinkhole IPs, block-page strings, and slang regexes inside core Python modules creates lock-in and breaks reuse.
+  Moving taxonomy aliases, multilingual discovery tokens, parking signatures, and regional network rules into stdlib `tomllib` profiles (`profiles/default.toml`, `profiles/id.toml`) keeps the core engine global while preserving full local ISP sinkhole and slang support when `--profile id` is selected.
+- **Multilingual zero-shot NLI with English hypotheses:**
+  `NliClassifier` (`MoritzLaurer/bge-m3-zeroshot-v2.0`) scores English intent-aligned hypotheses cross-lingually across 100+ languages without per-language translation pipelines.
+  In `profiles/id.toml`, text obfuscation normalization remains restricted to pure-target leetspeak expansions because mixing English tokens into non-English premises degraded NLI `Macro F1`.
 
-## DNS Resolution Policy
+## Discovery, Tiled CT & Rank Filtering
 
-- **Default to local DNS with an optional `--doh` toggle:**
-  Using the host's local resolver in `prefilter_live_targets` drops already-sinkholed or NXDOMAIN domains before opening Chromium tabs, ensuring captured hits are live under standard local resolution.
-  Passing `--doh` switches both `resolve_host_ips` (via `https://1.1.1.1/dns-query`) and Chromium resolver args to Cloudflare DoH without maintaining dual-query fallback logic.
-
-## Discovery, Deduplication & Backpressure
-
-- **Direct RFC 6962 CT polling instead of external CertStream daemons or flaky `crt.sh` scans:**
-  Live probing showed `wss://certstream.calidog.io/` unreachable and `crt.sh` wildcard queries timing out (`502` / read timeout), whereas Cloudflare CT logs (`nimbus2026`, `nimbus2027`) respond reliably with low latency.
-  `poll_ct_logs` parses X.509 SANs directly in Python, eliminating the need to build or supervise `certstream-server-go` while keeping `consume_certstream` available as an optional flag.
-- **Pause-and-snap backpressure over SQLite queue deletion:**
-  When `store.count_queued()` reaches `3,000`, `poll_ct_logs` pauses polling and snaps its CT cursor forward to `tree_size - 1500` upon resuming rather than deleting queued rows.
-  This preserves `seen_keys` deduplication history, avoids SQLite WAL delete churn, and keeps crawling focused on newly issued certificates.
-- **`O(1)` `canonical_key` state instead of timestamp-only cursors:**
-  `canonical_key` serves as the SQLite `PRIMARY KEY` and is preloaded into an in-memory `set[str]` (`seen_keys`), dropping cross-source duplicates and rapid restarts in `O(1)` time while `status = 'queued'` supports clean crash resumption.
-- **Skip generic public malware/phish dumps (`URLhaus`, `OpenPhish`, `PhishTank`):**
-  Public bulk feeds skew heavily toward stale global compromised CMS paths and high duplicate overlap.
+- **Static/Tiled CT (`tiled_logs`) alongside RFC 6962 polling and per-log `429` backoff:**
+  Most 2026 CT certificates land in CDN-backed Static/Tiled CT logs rather than classic `get-entries` endpoints, while classic logs aggressively return HTTP `429`.
+  Polling `tiled_logs` (`checkpoint` + `tile/data/...`) alongside RFC 6962 with per-log `LogHealth` exponential backoff (`Retry-After`) recovers modern CT coverage without needing an external broker.
+- **Tiered, PaaS-exempt `TrancoIndex` over naive Top-1M subtraction:**
+  Blindly dropping all Top-1M eTLD+1 roots suppresses high-traffic abuse domains (100k-1M), compromised mid-tier sites, and subdomains hosted on multi-tenant PaaS roots (`pages.dev`, `blogspot.com`, `workers.dev`, `vercel.app`).
+  `TrancoIndex` (64-bit BLAKE2b sorted arrays, ~8 MB/1M domains) hard-drops only Top `50k` non-PaaS roots and demotes `50k-1M` to `PRIORITY_LOW`, while never dropping `seed`, `ring`, or `san_cluster` items.
+- **Guarded `SanClusterIndex` over blind SAN fan-out:**
+  Multi-tenant CDN/LE certificates bundle dozens of unrelated domains; promoting all siblings on one hit floods a single-node browser pool.
+  `SanClusterIndex` indexes only focused certificates (`2 <= unique_apexes <= 10`, `<= 20` SANs), caps promotions to `2` hosts per apex under a per-minute token budget, and gates siblings through allowlists and Tranco before enqueueing.
+- **Skip generic global malware/phish feeds (`URLhaus`, `OpenPhish`, `PhishTank`, `Spamhaus DROP`):**
+  Those feeds skew heavily toward raw `IP:port` malware C2s, compromised benign CMS paths, or Western brand phishing with restrictive commercial/API access.
+- **Pause-and-snap backpressure and `O(1)` `canonical_key` dedup:**
+  When `store.count_queued()` reaches `3,000`, `poll_ct_logs` pauses and snaps forward on resume instead of deleting queued SQLite rows, while `seen_keys` rejects cross-source duplicates in `O(1)` time.
 
 ## Fetching & Concurrency
 
-- **Single `crawl4ai` renderer preceded by parallel async DNS/TCP liveness checks:**
-  Modern gambling mirrors and AMP cloakers frequently use client-side JS redirects, SPA frameworks, or browser checks where raw `httpx` fetches fail or return empty shells.
-  Maintaining one `crawl4ai` pool (`--disable-gpu`, `image`/`media`/`font`/`stylesheet` route blocking, `max_pages_before_recycle=300`) eliminates dual-extractor drift, while concurrent DNS + parallel `443`/`80` TCP probing (`timeout_s=1.5`) filters dead hosts cheaply beforehand.
-- **Continuous `crawl_one` workers over `arun_many` batch barriers:**
-  Batch `arun_many` stalls all browser tabs until the slowest `page_timeout` in a batch expires.
-  Switching `sieve/run.py` to `14` independent `_crawl_worker` coroutines calling `CrawlPool.crawl_one` (`page_timeout_ms=12000`, `70%` system RAM gate) raised measured live throughput from `6.3` to `220.9` classified pages/min.
-- **Filter parked/error stubs while keeping geo-blocked gambling pages:**
-  `is_dead_or_parked_page` drops `>= 400` HTTP errors, empty shells, `"Redirecting..."` stubs, and domain-for-sale pages, while preserving regional geo-block notices (e.g. `.bet`/`.casino` sites) that still identify active illegal operators.
+- **Single `crawl4ai` renderer over raw HTTP (`httpx`/`curl_cffi`) pre-fetching:**
+  Modern abuse sites use JS redirects, SPA shells, and WAF/TLS challenges where raw HTTP clients return decoy pages or require double classification paths.
+  Maintaining one `crawl4ai` pool (`--disable-gpu`, `image`/`media`/`font`/`stylesheet` route blocking, `max_pages_before_recycle=300`) preceded by async DNS + TCP `443`/`80` liveness avoids dual-extractor drift.
+- **Continuous `crawl_one` workers with `IpConcurrencyLimiter`:**
+  Replacing `arun_many` batch barriers with `14` independent `crawl_one` workers raised measured live throughput from `6.3` to `220.9` pages/min, and capping concurrent tabs to `<= 2` per origin IP prevents SAN siblings on shared hosting from triggering `429`s or tarpits.
 
-## Classification & Calibration
+## Classification, Evaluation & Output
 
-- **Single local NLI classifier (`bge-m3-zeroshot-v2.0`) over multi-stage cascades or paid APIs:**
-  We rejected multimodal VLM/OCR pipelines, local XGBoost Gate B cascades, and hot-path generative LLMs to keep latency low and failure modes minimal.
-  On `data/eval/benchmark_set.jsonl` (60 samples), local `MoritzLaurer/bge-m3-zeroshot-v2.0` FP16 (`log_odds` + `softmax` with intent-aligned hypotheses) achieved `Precision = 0.8750`, `Recall = 0.9333`, `Binary F1 = 0.9032`, `Macro F1 = 0.7378`, `p50 = 163.38ms`, and `$0.00` marginal cost.
-  `--classifier nli` is locked as the default while `JevClassifier` (`jev-1.14.0`) remains available via `--classifier jev`.
-- **Out-of-band LLM enrichment:**
-  `sieve/enrich.py` isolates generative LLM annotation (`note_140_id`, `mechanism_tag`) strictly to post-export CSVs so API latency and uncalibrated outputs never affect the crawl/classification hot path.
-
-## Storage, Observability & Export
-
-- **Time- and category-sharded JSON artifacts + Rich live telemetry:**
-  Partitioning scraped outputs under `data/scraped/<YYYY-MM-DD>/<category>/<hash[:2]>/<canonical_hash>.json` keeps directory indexes fast, while `metrics.jsonl`, `errors.jsonl`, and the `rich.live.Live` terminal UI expose real-time stage liveness and throughput.
-- **Clean 20-URL batch export without automated form submission:**
-  `sieve/export.py` emits validated `batch_XXXX.txt` files (max 20 URLs each) and `candidates.csv` without coupling collection to downstream submission endpoints.
+- **Single local NLI classifier (`bge-m3-zeroshot-v2.0`) over multi-stage cascades:**
+  FP16 CUDA inference runs at `$0.00` marginal cost and ~`163-190ms` median latency per page, with `JevClassifier` retained for A/B comparison.
+- **Three-layer evaluation framing:**
+  Offline `sieve/eval.py` benchmarks 120 balanced samples across 9 languages and 6 categories with per-category and per-language F1, designed to pair with live funnel-yield metrics and post-run precision audits.
+- **Decoupled export without portal lock-in:**
+  `sieve/export.py` writes validated URL batches, `candidates.csv`, and `hits.jsonl`, leaving any downstream rate-limited submission logic to external consumers reading SQLite WAL or `hits.jsonl`.
