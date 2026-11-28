@@ -1,0 +1,110 @@
+# Indonesia overlay: ISP DNS sinkholes and block pages, local bank/e-wallet brands,
+# Indonesian targeting signals, and obfuscated-slang normalization.
+
+name = "id"
+extends = "default"
+
+[discovery]
+extra_benign_root_domains = [
+  "kompas.com", "detik.com", "tempo.co", "cnnindonesia.com", "cnbcindonesia.com",
+  "tribunnews.com", "liputan6.com", "kumparan.com", "republika.co.id",
+  "bca.co.id", "bri.co.id", "bni.co.id", "bankmandiri.co.id", "dana.id",
+  "ovo.id", "gojek.com", "shopee.co.id", "tokopedia.com",
+]
+
+extra_suspect_tokens = [
+  # Indonesian bank, e-wallet, and government phishing lures
+  "brimo", "mybca", "klikbca", "livin", "mandiri", "shopeepay", "linkaja",
+  "gopay", "danakaget", "bansos", "bantuan", "tilang", "etle", "pajak", "npwp",
+  "bpjs", "dukcapil", "pemenang", "akun", "resmi", "coretax", "prakerja",
+  "tarif-baru", "konfirmasi-tarif", "perubahan-tarif", "blokir-rekening",
+  "verifikasi-rekening", "cek-bansos", "bea-cukai", "dirjen-pajak",
+  "pegadaian-lelang", "lelang-resmi", "mytelkomsel", "jnt-paket", "jne-paket",
+  # Indonesian gambling mirror and payment-rail compounds
+  "link-alternatif", "situs-resmi", "daftar-slot", "login-slot", "bocoran-rtp",
+  "pola-gacor", "anti-rungkad", "anti-nawala", "depo-qris", "wd-kilat",
+  "scatter-hitam", "slot-dana", "slot-qris", "bandar-togel", "togel-resmi",
+  "prediksi-hk", "syair-sdy",
+  # Indonesian predatory loan and debt-relief scam compounds
+  "pinjaman-online", "dana-cepat", "dana-kilat", "uang-kilat", "cair-cepat",
+  "tanpa-ktp", "tanpa-agunan", "tanpa-survey", "tanpa-jaminan", "joki-galbay",
+  "hapus-data-pinjol", "kredit-kilat", "modal-ktp",
+  # Indonesian adult slang and illicit goods/documents
+  "cewekbo", "cewebo", "panggilan", "ngentot", "coli", "ngewe", "colmek", "obat-aborsi",
+  "pil-aborsi", "cytotec-asli", "jasa-ijazah", "jual-ijazah", "bikin-ktp",
+  "jasa-dokumen",
+]
+
+extra_bounded_tokens = [
+  "bri", "bca", "bni", "bsi", "ovo", "dana", "sgp", "sdy", "hk", "pkv", "idn",
+  "vcs",
+]
+
+[network]
+sinkhole_ips = [
+  "36.86.63.185", "118.97.115.202", "202.3.218.137", "103.226.139.200",
+  "114.7.252.50", "127.0.0.1", "0.0.0.0",
+]
+
+blockpage_hosts = [
+  "internetbaik.telkomsel.com", "internetpositif.uzone.id", "mercusuar.uzone.id",
+  "internet-positif.org", "lamanlabuh.aduankonten.id", "trustpositif.komdigi.go.id",
+  "trustpositif.kominfo.go.id", "blockpage.xl.co.id", "safesurf.indosat",
+]
+
+blockpage_text_markers = [
+  "situs ini diblokir", "diblokir oleh kominfo", "diblokir oleh komdigi",
+  "internet positif", "internet baik", "laman labuh", "aduankonten",
+]
+
+target_tlds = [".id"]
+
+target_patterns = [
+  '\+62', '\b628\d{6,}', '\bqris\b', '\bgopay\b', '\bovo\b', '\bshopeepay\b',
+  '\blinkaja\b', '\b(?:via|saldo|ke)\s+dana\b', '\bdana\s+kaget\b', '\bmandiri\b',
+  '\bbca\b', '\bbri\b', '\bbni\b', '\bbsi\b', '\bbrimo\b', '\bmybca\b', '\blivin\b',
+  '\brupiah\b', '\brp\.?\s*\d', '\b\d+\s*(?:rb|ribu|jt|juta)\b', '\bpulsa\b',
+  '\btelkomsel\b', '\bdaftar\s+sekarang\b', '\bminimal\s+depo(?:sit)?\b',
+  '\bwd\s+(?:kilat|cepat)\b', '\bgacor\b', '\bmaxwin\b', '\btogel\b', '\bjudol\b',
+  '\bjudi\b', '\brungkad\b', '\bnawala\b', '\bpinjol\b', '\bpinjaman\b',
+  '\bgalbay\b', '\bbokep\b', '\bopen\s+bo\b', '\bsub\s+indo\b', '\bojk\b',
+  '\bkomdigi\b', '\bkominfo\b', '\bindonesia\b', '\bjakarta\b', '\bsurabaya\b',
+  '\bbandung\b', '\bmedan\b', '\bsitus\s+resmi\b', '\blink\s+alternatif\b',
+  '\bmasuk\s+akun\b', '\bkredit\s+cepat\b', '\bcair\s+cepat\b',
+  '\btanpa\s+(?:agunan|jaminan|potongan|ktp|survey)\b',
+]
+
+# Pure-Indonesian expansions: injecting English tokens into Indonesian text measurably lowered NLI macro F1.
+[text_normalizers]
+slang = [
+  ['\b(?:jud0l|judol|judi0nline)\b', "judi online judol"],
+  ['\b(?:sl0t|5lot|sl\*t)\b', "slot"],
+  ['\b(?:g4c0r|gac0r|g4cor|gacor)\b', "gacor slot judi"],
+  ['\b(?:m4xw1n|maxw1n|maxwin)\b', "maxwin jackpot slot judi"],
+  ['\b(?:t0gel|t0g3l|togel)\b', "togel lotere judi"],
+  ['\b(?:sc4tter|scater)\b', "scatter slot judi"],
+  ['\bdepo\b', "deposit"],
+  ['\bwd\b', "withdraw"],
+  ['\b(?:rtp\s+live|rtp\s+slot|bocoran\s+rtp|pola\s+gacor|pola\s+slot)\b', "return to player slot judi"],
+  ['\b(?:anti\s+rungkad|rungkad)\b', "kalah slot judi online"],
+  ['\b(?:anti\s+nawala|nawala)\b', "blokir situs judi online"],
+  ['\bbo\s+(?:togel|slot|resmi|terpercaya)\b', "bandar online judi"],
+  ['\b(?:jp\s+paus|jackpot\s+paus|jp)\b', "jackpot menang judi"],
+  ['\b(?:mix\s+parlay|parlay|sbobet|bandar\s+bola)\b', "taruhan judi bola"],
+  ['\b(?:pragmatic\s+play|pg\s+soft|habanero|spadegaming|joker123)\b', "provider slot judi"],
+  ['\b(?:pkv\s+games|idn\s+poker|bandarq|dominoqq|ceme\s+online)\b', "judi poker kartu online"],
+  ['\b(?:sabung\s+ayam|s128|sv388)\b', "judi sabung ayam"],
+  ['\b(?:colok\s+bebas|colok\s+jitu|paito\s+warna|syair\s+hk|live\s+draw\s+(?:hk|sgp|sdy)|toto\s+macau)\b', "lotere togel judi"],
+  ['\b(?:garansi\s+kekalahan|bonus\s+new\s+member|bonus\s+rollingan)\b', "bonus taruhan judi"],
+  ['\bpulsa\s+tanpa\s+potongan\b', "deposit pulsa judi"],
+  ['\b(?:p1njol|pinjol)\b', "pinjaman online pinjol"],
+  ['\b(?:galbay|gagal\s+bayar|dc\s+lapangan)\b', "gagal bayar pinjaman online"],
+  ['\b(?:dana\s+talangan|uang\s+kilat|cair\s+kilat|langsung\s+cair|tanpa\s+bi\s+checking|tanpa\s+slik)\b', "pinjaman uang tunai cepat cair"],
+  ['\bd[a4]na\s+kaget\b', "penipuan saldo dana kaget phishing"],
+  ['\b(?:titip\s+dana|profit\s+pasti|garansi\s+profit)\b', "penipuan investasi profit palsu"],
+  ['\b(?:b0kep|b\*kep)\b', "pornografi video dewasa"],
+  ['\b(?:open\s+bo|cewek\s+bo|cewe\s+bo|cewek\s+panggilan|pijat\s+plus|video\s+call\s+sex|vcs)\b', "layanan prostitusi dewasa"],
+  ['\b(?:colmek|ngewe|ngentot|memek|kontol|toket|tobrut|nekopoi)\b', "konten pornografi eksplisit dewasa"],
+  ['\b(?:obat\s+keras|daftar\s+g|pil\s+penggugur|obat\s+aborsi)\b', "penjualan obat keras ilegal"],
+  ['\b(?:ijazah\s+palsu|ijazah\s+aspal|akun\s+curian|stealer\s+logs|bank\s+logs|cvv\s+dumps)\b', "penjualan dokumen palsu data curian ilegal"],
+]

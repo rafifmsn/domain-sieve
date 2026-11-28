@@ -1,4 +1,4 @@
-"""Smoke tests for crawler asset blocking, DoH toggle, sinkhole detection, and Markdown extraction."""
+"""Tests for crawler asset blocking, DoH toggle, profile blockpages, per-IP caps, and Markdown."""
 
 from __future__ import annotations
 
@@ -7,15 +7,17 @@ import asyncio
 import httpx
 
 from sieve.crawler import (
+    IpConcurrencyLimiter,
     build_browser_args,
     build_pruned_markdown,
     extract_outbound_links,
+    is_blockpage,
     is_dead_or_parked_page,
-    is_trustpositif_block_page,
     prefilter_live_targets,
     resolve_host_ips,
     should_abort_resource,
 )
+from sieve.profile import load_profile
 from sieve.store import UrlRecord
 
 
@@ -36,21 +38,29 @@ def test_asset_blocking_and_doh_browser_args() -> None:
     assert any("1.1.1.1" in a for a in doh_args)
 
 
-def test_trustpositif_sinkhole_detection() -> None:
-    assert is_trustpositif_block_page("https://internetpositif.uzone.id/", "", "") is True
+def test_profile_driven_blockpage_detection() -> None:
+    prof_default = load_profile("default")
+    prof_id = load_profile("id")
+
+    # Default global profile has no regional blockpage rules
+    assert is_blockpage("https://internetpositif.uzone.id/", "", "", prof_default) is False
+    # Regional `id` profile catches ISP blockpages
+    assert is_blockpage("https://internetpositif.uzone.id/", "", "", prof_id) is True
     assert (
-        is_trustpositif_block_page(
+        is_blockpage(
             "https://example.com",
             "Situs Ini Diblokir",
             "Konten diblokir oleh Komdigi sesuai peraturan.",
+            prof_id,
         )
         is True
     )
     assert (
-        is_trustpositif_block_page(
-            "https://tokobudi.id",
-            "Toko Budi",
-            "Perlengkapan rumah tangga murah.",
+        is_blockpage(
+            "https://example.org",
+            "Example Store",
+            "Legitimate retail storefront.",
+            prof_id,
         )
         is False
     )
@@ -61,15 +71,22 @@ def test_dead_or_parked_page_detection() -> None:
     assert is_dead_or_parked_page("Redirecting...", "Redirecting...") is True
     assert (
         is_dead_or_parked_page(
-            "fly88app.com is for sale - Buy now for $499 | GoDaddy",
-            "fly88app.com is for sale - Buy now for $499. Get this domain today.",
+            "example.com is for sale",
+            "This domain name is parked free courtesy of Sedo Domain Parking.",
         )
         is True
     )
     assert (
         is_dead_or_parked_page(
-            "Slot88 Gacor",
-            "# Slot88 Gacor\nDaftar akun sekarang dan klaim bonus deposit harian via QRIS dan transfer bank.",
+            "Dominio en venta",
+            "Este dominio está a la venta. Contacte al propietario para comprar este dominio.",
+        )
+        is True
+    )
+    assert (
+        is_dead_or_parked_page(
+            "RoyalSpin Casino",
+            "# RoyalSpin Casino\nPlay 2,000+ real money slot machines, blackjack, and live roulette.",
         )
         is False
     )
@@ -77,30 +94,29 @@ def test_dead_or_parked_page_detection() -> None:
 
 def test_pruned_markdown_and_outbound_links() -> None:
     md = build_pruned_markdown(
-        title="Slot Gacor 88",
-        meta_description="Deposit QRIS 10rb",
-        raw_markdown="# Menu Utama\n## Promo Bonus\n" + ("Isi konten promo " * 200),
+        title="RoyalSpin Casino",
+        meta_description="Instant crypto deposits",
+        raw_markdown="# Lobby\n## Promotions\n" + ("Play live tables " * 200),
         max_body_chars=1500,
     )
-    assert md.startswith("# Slot Gacor 88")
-    assert "Description: Deposit QRIS 10rb" in md
-    assert "## Promo Bonus" in md
+    assert md.startswith("# RoyalSpin Casino")
+    assert "Description: Instant crypto deposits" in md
+    assert "## Promotions" in md
     assert len(md) < 2000
 
     links = extract_outbound_links(
-        base_url="https://slot88.xyz",
-        crawl4ai_links={"external": [{"href": "https://mirror88.vip/daftar"}], "internal": [{"href": "/promo"}]},
+        base_url="https://royalspin.bet",
+        crawl4ai_links={"external": [{"href": "https://mirror88.vip/signup"}], "internal": [{"href": "/promo"}]},
     )
-    assert "https://mirror88.vip/daftar" in links
-    assert "https://slot88.xyz/promo" in links
+    assert "https://mirror88.vip/signup" in links
+    assert "https://royalspin.bet/promo" in links
 
 
 def test_doh_resolver_and_sinkhole_prefilter(monkeypatch) -> None:
+    prof_id = load_profile("id")
+
     def doh_handler(request: httpx.Request) -> httpx.Response:
         assert request.url.host == "1.1.1.1"
-        name = request.url.params["name"]
-        if name == "blocked.xyz":
-            return httpx.Response(200, json={"Answer": [{"type": 1, "data": "36.86.63.185"}]})
         return httpx.Response(200, json={"Answer": [{"type": 1, "data": "93.184.216.34"}]})
 
     async def _run() -> None:
@@ -115,19 +131,42 @@ def test_doh_resolver_and_sinkhole_prefilter(monkeypatch) -> None:
                 return []
             return ["93.184.216.34"]
 
-        async def fake_tcp(ips: list[str], **_: object) -> bool:
-            return ips == ["93.184.216.34"]
+        async def fake_tcp(ip: str, **_: object) -> bool:
+            return ip == "93.184.216.34"
 
         monkeypatch.setattr("sieve.crawler.resolve_host_ips", fake_resolve)
         monkeypatch.setattr("sieve.crawler.check_tcp_liveness", fake_tcp)
 
         recs = [
-            UrlRecord("live.xyz", "h1", "https://live.xyz", "seed", "queued", None, None, None, None, None, None, None, "t", None, None),
-            UrlRecord("blocked.xyz", "h2", "https://blocked.xyz", "seed", "queued", None, None, None, None, None, None, None, "t", None, None),
-            UrlRecord("nx.xyz", "h3", "https://nx.xyz", "seed", "queued", None, None, None, None, None, None, None, "t", None, None),
+            UrlRecord("live.xyz", "h1", "https://live.xyz", "seed", "queued", 0, None, None, None, None, None, None, None, "t", None, None),
+            UrlRecord("blocked.xyz", "h2", "https://blocked.xyz", "seed", "queued", 0, None, None, None, None, None, None, None, "t", None, None),
+            UrlRecord("nx.xyz", "h3", "https://nx.xyz", "seed", "queued", 0, None, None, None, None, None, None, None, "t", None, None),
         ]
-        live, dead = await prefilter_live_targets(recs)
-        assert [r.canonical_key for r in live] == ["live.xyz"]
-        assert dict(dead) == {"blocked.xyz": "isp_blocked", "nx.xyz": "nxdomain"}
+        live, dead = await prefilter_live_targets(recs, sinkhole_ips=prof_id.sinkhole_ips)
+        assert len(live) == 1
+        assert live[0].record.canonical_key == "live.xyz"
+        assert live[0].ip == "93.184.216.34"
+        assert dict(dead) == {"blocked.xyz": "sinkholed", "nx.xyz": "nxdomain"}
 
     asyncio.run(_run())
+
+
+def test_per_ip_concurrency_limiter_caps_active_tabs() -> None:
+    limiter = IpConcurrencyLimiter(per_ip=2)
+    active = 0
+    peak = 0
+
+    async def _worker() -> None:
+        nonlocal active, peak
+        async with limiter.hold("203.0.113.10"):
+            active += 1
+            peak = max(peak, active)
+            await asyncio.sleep(0.02)
+            active -= 1
+
+    async def _run() -> None:
+        await asyncio.gather(*(_worker() for _ in range(6)))
+
+    asyncio.run(_run())
+    assert peak == 2
+    assert limiter.active_ips() == 0

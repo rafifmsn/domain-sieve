@@ -6,31 +6,39 @@ import argparse
 import asyncio
 import logging
 import signal
+import statistics
 import sys
 import time
 import uuid
 from contextlib import nullcontext
 from pathlib import Path
+from typing import Any
 
+import psutil
 from rich.console import Group
 from rich.live import Live
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
+from sieve.canon import validate_and_canonicalize
 from sieve.classify import Classifier, ClassifyInput, build_classifier
-from sieve.config import ILLEGAL_CATEGORIES, Settings
-from sieve.crawler import CrawlOutcome, CrawlPool, prefilter_live_targets
+from sieve.config import Settings
+from sieve.crawler import CrawlOutcome, CrawlPool, LiveTarget, prefilter_live_targets
 from sieve.discover import (
+    CtLog,
+    DomainGate,
+    SanClusterIndex,
+    TrancoIndex,
     consume_certstream,
     extract_ring_candidates,
-    fetch_crtsh_domains,
+    fetch_crtsh_candidates,
     generate_dnstwist_candidates,
-    ingest_nrd_file,
+    ingest_list_file,
     poll_ct_logs,
 )
 from sieve.metrics import RunMetricsTracker, write_sharded_artifact
-from sieve.store import SieveStore, UrlRecord
+from sieve.store import PRIORITY_HIGH, SieveStore, UrlRecord
 
 logger = logging.getLogger(__name__)
 
@@ -42,11 +50,9 @@ def build_live_dashboard(
     queued_count: int,
 ) -> Group:
     """Render a compact interactive Rich dashboard for pipeline progress and liveness."""
-    snap = {
-        "elapsed_s": max(time.monotonic() - tracker._start_mono, 1e-6),
-        "idle_s": max(time.monotonic() - tracker.last_activity_mono, 0.0),
-    }
-    elapsed_m, elapsed_sec = divmod(int(snap["elapsed_s"]), 60)
+    elapsed_s = max(time.monotonic() - tracker._start_mono, 1e-6)
+    idle_s = max(time.monotonic() - tracker.last_activity_mono, 0.0)
+    elapsed_m, elapsed_sec = divmod(int(elapsed_s), 60)
     elapsed_h, elapsed_m = divmod(elapsed_m, 60)
     elapsed_str = f"{elapsed_h:02d}:{elapsed_m:02d}:{elapsed_sec:02d}"
 
@@ -54,26 +60,25 @@ def build_live_dashboard(
     dns_checked = counts.get("dns_checked", 0)
     dns_pass_pct = (100.0 * counts.get("dns_passed", 0) / dns_checked) if dns_checked else 0.0
     total_done = counts.get("classified", 0) + counts.get("benign", 0)
-    pages_per_min = (total_done / snap["elapsed_s"]) * 60.0
+    pages_per_min = (total_done / elapsed_s) * 60.0
     rss_mb = tracker._process.memory_info().rss / (1024 * 1024)
 
     header = Text()
     header.append("domain-sieve", style="bold cyan")
-    header.append(f"  run={tracker.run_id}  mode={tracker.mode}  dns={settings.dns_mode}  ")
+    header.append(
+        f"  run={tracker.run_id}  mode={tracker.mode}  profile={settings.profile.name}  "
+        f"dns={settings.dns_mode}  "
+    )
     header.append(f"clf={tracker.classifier_id}\n", style="dim")
-    header.append(f"stage: ", style="dim")
+    header.append("stage: ", style="dim")
     header.append(tracker.current_stage, style="bold green")
-    header.append(f"   elapsed: {elapsed_str}   last_signal: {snap['idle_s']:.1f}s ago")
+    header.append(f"   elapsed: {elapsed_str}   last_signal: {idle_s:.1f}s ago")
 
     funnel = Table(title="Pipeline Funnel", expand=True, show_edge=True)
     funnel.add_column("Stage", style="cyan")
     funnel.add_column("Count", justify="right", style="bold")
     funnel.add_column("Metric", style="magenta")
     funnel.add_column("Value", justify="right")
-
-    import statistics
-
-    import psutil
 
     crawl_p50 = (
         f"{statistics.median(tracker._crawl_latencies_ms):.1f} ms"
@@ -100,8 +105,8 @@ def build_live_dashboard(
         crawl_p50,
     )
     funnel.add_row(
-        "Deduped (O(1))",
-        f"{counts.get('deduped', 0):,}",
+        "Deduped / SAN Promoted",
+        f"{counts.get('deduped', 0):,} / {counts.get('san_promoted', 0):,}",
         "Classify p50",
         clf_p50,
     )
@@ -126,8 +131,8 @@ def build_live_dashboard(
 
     hits_table = Table(title="Recent Classified Hits", expand=True)
     hits_table.add_column("Time", width=9)
-    hits_table.add_column("Category", width=14, style="bold yellow")
-    hits_table.add_column("ID", width=4, justify="center")
+    hits_table.add_column("Category", width=16, style="bold yellow")
+    hits_table.add_column("Lang", width=6, justify="center")
     hits_table.add_column("Conf", width=6, justify="right")
     hits_table.add_column("Canonical Key", overflow="ellipsis")
 
@@ -136,7 +141,7 @@ def build_live_dashboard(
             hits_table.add_row(
                 str(hit["time"]),
                 str(hit["category"]),
-                "Y" if hit["is_id"] else "-",
+                str(hit.get("lang", "-")),
                 f"{hit['confidence']:.2f}",
                 str(hit["key"]),
             )
@@ -159,6 +164,7 @@ async def run_pipeline(
     enable_certstream: bool = False,
     enable_ct_logs: bool | None = None,
     enable_dnstwist: bool = False,
+    enable_san_cluster: bool = True,
     max_batches: int | None = None,
     batch_size: int = 64,
     duration_seconds: float | None = None,
@@ -168,6 +174,7 @@ async def run_pipeline(
     run_id = f"run-{uuid.uuid4().hex[:10]}"
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
+    profile = settings.profile
 
     has_manual_sources = bool(seed_files or nrd_files or crtsh_keywords or enable_certstream)
     use_ct_logs = enable_ct_logs if enable_ct_logs is not None else (not has_manual_sources)
@@ -178,9 +185,20 @@ async def run_pipeline(
         except NotImplementedError:
             pass
 
+    tranco: TrancoIndex | None = None
+    if settings.tranco_path and settings.tranco_path.is_file():
+        tranco = TrancoIndex.from_csv(
+            settings.tranco_path,
+            drop_top=settings.tranco_drop_top,
+            demote_top=settings.tranco_demote_top,
+        )
+        logger.info("Loaded Tranco index (%d entries) from %s", len(tranco), settings.tranco_path)
+
+    gate = DomainGate(profile=profile, tranco=tranco)
+    san_index = SanClusterIndex() if enable_san_cluster else None
     mode = "ctlog" if use_ct_logs else ("certstream" if enable_certstream else "batch")
 
-    with SieveStore(settings.db_path) as store:
+    with SieveStore(settings.db_path, category_aliases=profile.category_aliases) as store:
         tracker = RunMetricsTracker(
             runs_dir=settings.runs_dir,
             run_id=run_id,
@@ -190,7 +208,6 @@ async def run_pipeline(
             store=store,
         )
 
-        # Redirect root logger to run.log when rich Live dashboard owns the terminal
         file_handler: logging.FileHandler | None = None
         root_logger = logging.getLogger()
         saved_handlers: list[logging.Handler] = []
@@ -204,40 +221,29 @@ async def run_pipeline(
             )
             root_logger.addHandler(file_handler)
 
-        # Backward historical seeds & NRD ingestion before opening browser pool
         tracker.set_stage("ingesting seeds")
         for seed_path in seed_files or []:
             if seed_path.is_file():
-                ins, skip = ingest_nrd_file(
-                    seed_path,
-                    store,
-                    cursor_name=f"seed:{seed_path.name}",
-                    source="seed",
-                )
+                ins, skip = ingest_list_file(seed_path, store, source="seed")
                 tracker.inc("discovered", ins)
                 tracker.inc("deduped", skip)
 
         for nrd_path in nrd_files or []:
             if nrd_path.is_file():
-                ins, skip = ingest_nrd_file(
-                    nrd_path,
-                    store,
-                    cursor_name=f"nrd:{nrd_path.name}",
-                    source="nrd",
-                )
+                ins, skip = ingest_list_file(nrd_path, store, source="nrd", gate=gate)
                 tracker.inc("discovered", ins)
                 tracker.inc("deduped", skip)
 
         for kw in crtsh_keywords or []:
             try:
-                domains = await fetch_crtsh_domains(kw, limit=200)
-                ins, skip = store.enqueue_many((d, "crtsh") for d in domains)
+                cands = await fetch_crtsh_candidates(kw, gate=gate, limit=200)
+                ins, skip = store.enqueue_many(cands)
                 tracker.inc("discovered", ins)
                 tracker.inc("deduped", skip)
             except Exception as exc:
                 tracker.log_error("discover_crtsh", kw, str(exc))
 
-        def _on_ct_batch(scanned: int, inserted: int, skipped: int, _log_url: str) -> None:
+        def _on_ct_batch(scanned: int, inserted: int, skipped: int, _log: CtLog) -> None:
             tracker.inc("ct_scanned", scanned)
             if inserted:
                 tracker.inc("discovered", inserted)
@@ -248,13 +254,25 @@ async def run_pipeline(
         if enable_certstream:
             discovery_tasks.append(
                 asyncio.create_task(
-                    consume_certstream(settings.certstream_url, store, stop_event=stop_event)
+                    consume_certstream(
+                        settings.certstream_url,
+                        store,
+                        stop_event=stop_event,
+                        gate=gate,
+                        san_index=san_index,
+                    )
                 )
             )
         if use_ct_logs:
             discovery_tasks.append(
                 asyncio.create_task(
-                    poll_ct_logs(store, stop_event=stop_event, on_batch=_on_ct_batch)
+                    poll_ct_logs(
+                        store,
+                        stop_event=stop_event,
+                        gate=gate,
+                        san_index=san_index,
+                        on_batch=_on_ct_batch,
+                    )
                 )
             )
 
@@ -311,8 +329,8 @@ async def run_pipeline(
                     store.mark_error(o.canonical_key, http_status=o.http_status)
                 return
 
-            ring_buffer: list[tuple[str, str]] = []
-            dnstwist_buffer: list[tuple[str, str]] = []
+            expansion_buffer: list[tuple[str, str, int]] = []
+            san_buffer: list[tuple[str, str, int]] = []
 
             for outcome, verdict in zip(outcomes, verdicts, strict=True):
                 tracker.record_classify_latency(verdict.latency_ms)
@@ -327,7 +345,8 @@ async def run_pipeline(
                     title=outcome.title,
                     markdown=outcome.markdown,
                     category=verdict.category,
-                    is_id_targeted=verdict.is_id_targeted,
+                    target_match=verdict.target_match,
+                    detected_lang=verdict.detected_lang,
                     confidence=verdict.confidence,
                     classifier_id=verdict.classifier_id,
                     latency_ms=verdict.latency_ms,
@@ -335,7 +354,7 @@ async def run_pipeline(
                 store.mark_classified(
                     outcome.canonical_key,
                     category=verdict.category,
-                    is_id_targeted=verdict.is_id_targeted,
+                    target_match=verdict.target_match,
                     confidence=verdict.confidence,
                     classifier_id=verdict.classifier_id,
                     artifact_path=str(relpath),
@@ -344,7 +363,8 @@ async def run_pipeline(
                 tracker.record_hit(
                     canonical_key=outcome.canonical_key,
                     category=verdict.category,
-                    is_id_targeted=verdict.is_id_targeted,
+                    target_match=verdict.target_match,
+                    detected_lang=verdict.detected_lang,
                     confidence=verdict.confidence,
                 )
                 if verdict.category == "benign":
@@ -352,15 +372,14 @@ async def run_pipeline(
                 else:
                     tracker.inc("classified")
 
-                if verdict.category in ILLEGAL_CATEGORIES and verdict.confidence >= 0.70:
-                    from sieve.canon import validate_and_canonicalize
-
+                if verdict.category in profile.illegal_categories and verdict.confidence >= settings.hit_threshold:
                     src_host = outcome.canonical_key.split("/", 1)[0]
                     depth = hop_depths.get(outcome.canonical_key, 0)
                     ring_urls = extract_ring_candidates(
                         source_category=verdict.category,
                         source_host=src_host,
                         outbound_links=outcome.outbound_links,
+                        profile=profile,
                         hop_depth=depth,
                         max_hop_depth=2,
                     )
@@ -368,17 +387,25 @@ async def run_pipeline(
                         rcanon = validate_and_canonicalize(rurl)
                         if rcanon is not None:
                             hop_depths.setdefault(rcanon.canonical_key, depth + 1)
-                        ring_buffer.append((rurl, "ring"))
+                        expansion_buffer.append((rurl, "ring", PRIORITY_HIGH))
+
+                    if san_index is not None:
+                        for sib in san_index.take_siblings(src_host):
+                            prio = gate.admit_sibling(sib)
+                            if prio is not None:
+                                san_buffer.append((f"https://{sib}", "san_cluster", prio))
+
                     if enable_dnstwist and verdict.confidence >= 0.75:
                         for durl in generate_dnstwist_candidates(src_host, max_variants=20):
-                            dnstwist_buffer.append((durl, "dnstwist"))
+                            expansion_buffer.append((durl, "dnstwist", PRIORITY_HIGH))
 
-            if ring_buffer:
-                ins, skip = store.enqueue_many(ring_buffer)
+            if expansion_buffer:
+                ins, skip = store.enqueue_many(expansion_buffer)
                 tracker.inc("discovered", ins)
                 tracker.inc("deduped", skip)
-            if dnstwist_buffer:
-                ins, skip = store.enqueue_many(dnstwist_buffer)
+            if san_buffer:
+                ins, skip = store.enqueue_many(san_buffer)
+                tracker.inc("san_promoted", ins)
                 tracker.inc("discovered", ins)
                 tracker.inc("deduped", skip)
 
@@ -387,33 +414,19 @@ async def run_pipeline(
             if outcome.status == "crawled":
                 tracker.inc("crawled")
                 tracker.record_crawl_latency(outcome.latency_ms)
-                store.mark_crawled(
-                    outcome.canonical_key,
-                    http_status=outcome.http_status,
-                )
+                store.mark_crawled(outcome.canonical_key, http_status=outcome.http_status)
                 await classify_queue.put(outcome)
-            elif outcome.status in ("isp_blocked", "dead"):
+            elif outcome.status in ("blocked", "dead"):
                 tracker.inc("dead")
-                store.mark_dead(
-                    outcome.canonical_key,
-                    http_status=outcome.http_status,
-                )
+                store.mark_dead(outcome.canonical_key, http_status=outcome.http_status)
             else:
-                store.mark_error(
-                    outcome.canonical_key,
-                    http_status=outcome.http_status,
-                )
-                tracker.log_error(
-                    "crawler",
-                    outcome.canonical_key,
-                    outcome.error_message,
-                )
+                store.mark_error(outcome.canonical_key, http_status=outcome.http_status)
+                tracker.log_error("crawler", outcome.canonical_key, outcome.error_message)
 
         clf_task = asyncio.create_task(_classifier_worker())
 
         def _render_ui() -> Group:
-            q_cnt = store.count_queued()
-            return build_live_dashboard(tracker, settings=settings, queued_count=q_cnt)
+            return build_live_dashboard(tracker, settings=settings, queued_count=store.count_queued())
 
         live_ctx: Any = (
             Live(_render_ui(), refresh_per_second=2, screen=False)
@@ -430,7 +443,7 @@ async def run_pipeline(
 
         ui_task: asyncio.Task[None] | None = None
         crawl_workers: list[asyncio.Task[None]] = []
-        live_queue: asyncio.Queue[UrlRecord | None] = asyncio.Queue(
+        live_queue: asyncio.Queue[LiveTarget | None] = asyncio.Queue(
             maxsize=max(settings.crawl_concurrency * 3, 48)
         )
         try:
@@ -440,34 +453,34 @@ async def run_pipeline(
 
                 tracker.set_stage("launching browser pool")
                 async with CrawlPool(
+                    profile=profile,
                     doh_enabled=settings.doh_enabled,
                     concurrency=settings.crawl_concurrency,
+                    per_ip_concurrency=settings.per_ip_concurrency,
                     memory_threshold_pct=settings.memory_threshold_pct,
                 ) as pool:
                     processed_batches = 0
                     streaming = enable_certstream or use_ct_logs
-                    use_continuous = hasattr(pool, "crawl_one")
 
-                    if use_continuous:
-                        async def _crawl_worker() -> None:
-                            while True:
-                                rec = await live_queue.get()
-                                if rec is None:
-                                    live_queue.task_done()
-                                    break
-                                try:
-                                    if stop_event.is_set():
-                                        in_flight.discard(rec.canonical_key)
-                                    else:
-                                        outcome = await pool.crawl_one(rec)
-                                        await _handle_crawl_outcome(outcome)
-                                finally:
-                                    live_queue.task_done()
+                    async def _crawl_worker() -> None:
+                        while True:
+                            target = await live_queue.get()
+                            if target is None:
+                                live_queue.task_done()
+                                break
+                            try:
+                                if stop_event.is_set():
+                                    in_flight.discard(target.record.canonical_key)
+                                else:
+                                    outcome = await pool.crawl_one(target)
+                                    await _handle_crawl_outcome(outcome)
+                            finally:
+                                live_queue.task_done()
 
-                        crawl_workers = [
-                            asyncio.create_task(_crawl_worker())
-                            for _ in range(settings.crawl_concurrency)
-                        ]
+                    crawl_workers = [
+                        asyncio.create_task(_crawl_worker())
+                        for _ in range(settings.crawl_concurrency)
+                    ]
 
                     while not stop_event.is_set():
                         if max_batches is not None and processed_batches >= max_batches:
@@ -481,8 +494,7 @@ async def run_pipeline(
                                 tracker.set_stage("waiting for CT discovery")
                                 await asyncio.sleep(0.5)
                                 continue
-                            if use_continuous:
-                                await live_queue.join()
+                            await live_queue.join()
                             await classify_queue.join()
                             queued = store.claim_queued_batch(
                                 limit=batch_size,
@@ -498,6 +510,7 @@ async def run_pipeline(
                         tracker.set_stage(f"DNS/TCP pre-filter ({len(queued)})")
                         live_targets, dead = await prefilter_live_targets(
                             queued,
+                            sinkhole_ips=profile.sinkhole_ips,
                             doh_enabled=settings.doh_enabled,
                         )
                         tracker.inc("dns_checked", len(queued))
@@ -510,26 +523,20 @@ async def run_pipeline(
                             logger.debug("Pre-filter dropped %s (%s)", dead_key, reason)
 
                         if live_targets:
-                            if use_continuous:
-                                tracker.set_stage(
-                                    f"crawling ({settings.crawl_concurrency} workers, buf={live_queue.qsize()})"
-                                )
-                                for rec in live_targets:
-                                    if stop_event.is_set():
-                                        in_flight.discard(rec.canonical_key)
-                                    else:
-                                        await live_queue.put(rec)
-                            else:
-                                tracker.set_stage(f"crawling ({len(live_targets)} live)")
-                                outcomes = await pool.crawl_batch(live_targets)
-                                for outcome in outcomes:
-                                    await _handle_crawl_outcome(outcome)
+                            tracker.set_stage(
+                                f"crawling ({settings.crawl_concurrency} workers, buf={live_queue.qsize()})"
+                            )
+                            for target in live_targets:
+                                if stop_event.is_set():
+                                    in_flight.discard(target.record.canonical_key)
+                                else:
+                                    await live_queue.put(target)
 
                         tracker.snapshot(ended=False)
                         if live is not None:
                             live.update(_render_ui())
 
-                    if use_continuous and not stop_event.is_set():
+                    if not stop_event.is_set():
                         await live_queue.join()
         finally:
             stop_event.set()
@@ -562,16 +569,24 @@ async def run_pipeline(
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Run domain-sieve pipeline")
+    parser.add_argument("--profile", default=None, help="Profile name or .toml path (default: env SIEVE_PROFILE or 'default')")
     parser.add_argument("--classifier", choices=["nli", "jev"], default=None)
     parser.add_argument("--doh", action="store_true", help="Enable Cloudflare DoH 1.1.1.1")
+    parser.add_argument("--tranco-file", type=Path, default=None, help="Path to Tranco top-1m CSV")
     parser.add_argument("--certstream", action="store_true", help="Consume CertStream WebSocket")
     parser.add_argument(
         "--ct-logs",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Poll public RFC 6962 CT logs directly (auto-enabled when no seeds are passed)",
+        help="Poll Static/Tiled and RFC 6962 CT logs directly (auto-enabled when no seeds are passed)",
     )
     parser.add_argument("--dnstwist", action="store_true", help="Generate dnstwist variants on hits")
+    parser.add_argument(
+        "--san-cluster",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Promote siblings from focused SAN certificates on hits (default: enabled)",
+    )
     parser.add_argument("--seed-file", type=Path, action="append", default=[])
     parser.add_argument("--nrd-file", type=Path, action="append", default=[])
     parser.add_argument("--crtsh", action="append", default=[], help="Historical crt.sh keyword")
@@ -587,9 +602,15 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    settings = Settings.from_env(doh_enabled=args.doh, classifier_backend=args.classifier)
+    settings = Settings.from_env(
+        doh_enabled=args.doh,
+        classifier_backend=args.classifier,
+        profile_name=args.profile,
+        tranco_path=args.tranco_file,
+    )
     classifier = build_classifier(
         settings.classifier_backend,
+        profile=settings.profile,
         nli_model_id=settings.nli_model_id,
         nli_batch_size=settings.nli_batch_size,
         typesafe_api_key=settings.typesafe_api_key,
@@ -606,6 +627,7 @@ def main(argv: list[str] | None = None) -> None:
             enable_certstream=args.certstream,
             enable_ct_logs=args.ct_logs,
             enable_dnstwist=args.dnstwist,
+            enable_san_cluster=args.san_cluster,
             max_batches=args.max_batches,
             batch_size=args.batch_size,
             duration_seconds=args.duration_seconds,

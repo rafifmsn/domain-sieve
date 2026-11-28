@@ -1,4 +1,4 @@
-"""Tests for classifier normalization, Jev HTTP client, and A/B eval harness."""
+"""Tests for language detection, profile normalization, Jev HTTP client, and multilingual eval."""
 
 from __future__ import annotations
 
@@ -12,10 +12,10 @@ from sieve.classify import (
     ClassificationResult,
     ClassifyInput,
     JevClassifier,
-    detect_indonesian_targeting,
-    normalize_indonesian_slang,
+    detect_language_hint,
 )
-from sieve.eval import run_ab_eval
+from sieve.eval import load_benchmark_set, run_ab_eval
+from sieve.profile import load_profile
 from sieve.store import SieveStore
 
 
@@ -23,27 +23,31 @@ class _StubClassifier:
     def __init__(self, classifier_id: str, fail_on_benign: bool = False) -> None:
         self.classifier_id = classifier_id
         self.fail_on_benign = fail_on_benign
+        self.profile = load_profile("default")
 
     def classify_batch(self, items: Sequence[ClassifyInput]) -> list[ClassificationResult]:
         out: list[ClassificationResult] = []
         for item in items:
-            text = normalize_indonesian_slang(f"{item.title} {item.markdown}").lower()
-            if "slot" in text or "togel" in text or "casino" in text:
-                cat = "judol"
-            elif "pinjol" in text or "pinjaman" in text or "payday" in text:
-                cat = "pinjol"
-            elif "otp" in text or "phishing" in text or "seed phrase" in text:
+            text = f"{item.title} {item.markdown}".lower()
+            if any(k in text for k in ("slot", "casino", "apuesta", "cassino", "казино", "togel")):
+                cat = "gambling"
+            elif any(k in text for k in ("loan", "payday", "prestamo", "emprestimo", "займ", "pinjol", "kredit")):
+                cat = "predatory_loans"
+            elif any(k in text for k in ("otp", "phishing", "seed phrase", "verify", "tarifa")):
                 cat = "phishing_scam"
-            elif "porn" in text or "bokep" in text or "adult" in text:
-                cat = "adult_ilegal"
+            elif any(k in text for k in ("porn", "bokep", "escort", "порно", "sexe")):
+                cat = "explicit_adult"
+            elif any(k in text for k in ("stealer", "counterfeit", "prescription", "диплом", "receta")):
+                cat = "other_illegal"
             else:
                 cat = "benign"
-            if self.fail_on_benign and "komdigi" in text:
-                cat = "judol"
+            if self.fail_on_benign and "wikipedia" in item.url:
+                cat = "gambling"
             out.append(
                 ClassificationResult(
                     category=cat,
-                    is_id_targeted=detect_indonesian_targeting(item.url, text),
+                    target_match=self.profile.matches_target(item.url, text),
+                    detected_lang=detect_language_hint(text),
                     confidence=0.9,
                     classifier_id=self.classifier_id,
                     latency_ms=12.0,
@@ -52,21 +56,29 @@ class _StubClassifier:
         return out
 
 
-def test_slang_normalization_and_id_targeting() -> None:
-    norm = normalize_indonesian_slang(
-        "Situs jud0l g4c0r m4xw1n anti rungkad bo togel depo QRIS open bo galbay"
-    )
+def test_language_detection_multilingual() -> None:
+    assert detect_language_hint("Play slots and blackjack for real money with your account") == "en"
+    assert detect_language_hint("Apuestas deportivas para ganar dinero gratis con tu cuenta") == "es"
+    assert detect_language_hint("Онлайн казино и ставки на спорт") == "ru"
+    assert detect_language_hint("Daftar sekarang untuk promo dan bonus akun resmi") == "id"
+    assert detect_language_hint("Pour jouer avec votre compte gratuit") == "fr"
+
+
+def test_id_profile_overlay_and_target_matching() -> None:
+    prof_default = load_profile("default")
+    prof_id = load_profile("id")
+
+    raw = "Situs jud0l g4c0r m4xw1n anti rungkad bo togel depo QRIS open bo galbay"
+    assert prof_default.normalize_text(raw) == raw
+    assert prof_default.matches_target("https://slot88.xyz", raw) is False
+
+    norm = prof_id.normalize_text(raw)
     assert "judi online" in norm
     assert "gacor slot judi" in norm
     assert "maxwin jackpot slot judi" in norm
-    assert "kalah slot judi online" in norm
-    assert "bandar online judi" in norm
-    assert "layanan prostitusi dewasa" in norm
-    assert "gagal bayar pinjaman online" in norm
-    assert detect_indonesian_targeting("https://slot88.xyz", norm) is True
-    # English deposit/withdraw should not falsely trigger Indonesian targeting
+    assert prof_id.matches_target("https://slot88.xyz", norm) is True
     assert (
-        detect_indonesian_targeting(
+        prof_id.matches_target(
             "https://royalspin.bet",
             "Play slots and table games. Instant USD deposit and withdraw.",
         )
@@ -75,33 +87,39 @@ def test_slang_normalization_and_id_targeting() -> None:
 
 
 def test_jev_classifier_mock_transport() -> None:
+    prof_default = load_profile("default")
+
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.url.path == "/v1/decisions"
         body = json.loads(request.content)
         assert body["model"] == "jev-1.14.0"
-        assert "judol" in body["options"]
+        assert "gambling" in body["options"]
         return httpx.Response(
             200,
             json={
-                "choice": "judol",
-                "probabilities": {"judol": 0.94, "benign": 0.06},
+                "choice": "gambling",
+                "probabilities": {"gambling": 0.94, "benign": 0.06},
                 "usage": {"input_tokens": 120},
             },
         )
 
-    transport = httpx.MockTransport(handler)
-    clf = JevClassifier(api_key="test-key", transport=transport)
-    res = clf.classify_batch([ClassifyInput(url="https://slot.xyz", markdown="Slot gacor QRIS")])
+    clf = JevClassifier(api_key="test-key", profile=prof_default, transport=httpx.MockTransport(handler))
+    res = clf.classify_batch([ClassifyInput(url="https://royalspin.bet", markdown="Play slots for real money")])
     assert len(res) == 1
-    assert res[0].category == "judol"
+    assert res[0].category == "gambling"
     assert res[0].confidence == 0.94
-    assert res[0].is_id_targeted is True
+    assert res[0].detected_lang == "en"
     assert res[0].est_cost_usd > 0
     clf.close()
 
 
-def test_ab_eval_writes_report_and_disagreements(tmp_path: Path) -> None:
+def test_multilingual_benchmark_and_ab_eval(tmp_path: Path) -> None:
     dataset = Path("data/eval/benchmark_set.jsonl")
+    samples = load_benchmark_set(dataset)
+    assert len(samples) == 120
+    langs = {s.lang for s in samples}
+    assert {"en", "es", "pt", "ru", "id", "vi", "tr", "fr", "de"} <= langs
+
     reports_dir = tmp_path / "reports"
     with SieveStore(tmp_path / "sieve.db") as store:
         summary = run_ab_eval(
@@ -110,6 +128,10 @@ def test_ab_eval_writes_report_and_disagreements(tmp_path: Path) -> None:
             classifiers=[_StubClassifier("stub-a"), _StubClassifier("stub-b", fail_on_benign=True)],
             store=store,
         )
-        assert Path(summary["report_md"]).is_file()
+        report_text = Path(summary["report_md"]).read_text(encoding="utf-8")
+        assert "Per-Category F1" in report_text
+        assert "Per-Language Breakdown" in report_text
         assert Path(summary["disagreements_csv"]).is_file()
         assert len(summary["metrics"]) == 2
+        assert "en" in summary["metrics"][0].per_language_f1
+        assert "es" in summary["metrics"][0].per_language_f1

@@ -1,30 +1,23 @@
-"""Configuration and environment loading for domain-sieve."""
+"""Environment-driven runtime settings and UTC time helpers."""
 
 from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
-WIB = ZoneInfo("Asia/Jakarta")
+from sieve.profile import SieveProfile, load_profile
 
-CATEGORIES = (
-    "judol",
-    "pinjol",
-    "phishing_scam",
-    "adult_ilegal",
-    "other_ilegal",
-    "benign",
-)
 
-ILLEGAL_CATEGORIES = (
-    "judol",
-    "pinjol",
-    "phishing_scam",
-    "adult_ilegal",
-    "other_ilegal",
-)
+def now_iso() -> str:
+    """Return the current UTC timestamp in ISO-8601 format."""
+    return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+def utc_date() -> str:
+    """Return the current UTC date as YYYY-MM-DD for artifact partitioning."""
+    return datetime.now(UTC).strftime("%Y-%m-%d")
 
 
 def _load_dotenv(dotenv_path: Path) -> None:
@@ -46,19 +39,24 @@ class Settings:
     """Runtime settings resolved from environment variables and CLI overrides."""
 
     data_dir: Path
+    profile: SieveProfile
     certstream_url: str
     classifier_backend: str
     nli_model_id: str
     typesafe_api_key: str
     typesafe_base_url: str
-    deepseek_base_url: str
-    deepseek_api_key: str
-    deepseek_model: str
+    enrich_base_url: str
+    enrich_api_key: str
+    enrich_model: str
+    tranco_path: Path | None = None
+    tranco_drop_top: int = 50_000
+    tranco_demote_top: int = 1_000_000
     doh_enabled: bool = False
     crawl_concurrency: int = 14
+    per_ip_concurrency: int = 2
     memory_threshold_pct: float = 70.0
     nli_batch_size: int = 16
-    export_threshold: float = 0.70
+    hit_threshold: float = 0.70
 
     @property
     def db_path(self) -> Path:
@@ -82,7 +80,7 @@ class Settings:
 
     @property
     def dns_mode(self) -> str:
-        return "doh" if self.doh_enabled else "isp"
+        return "doh" if self.doh_enabled else "system"
 
     @classmethod
     def from_env(
@@ -91,19 +89,25 @@ class Settings:
         data_dir: Path | None = None,
         doh_enabled: bool = False,
         classifier_backend: str | None = None,
+        profile_name: str | None = None,
+        tranco_path: Path | None = None,
     ) -> Settings:
         _load_dotenv(Path.cwd() / ".env")
-        resolved_data = data_dir or Path(os.environ.get("DATA_DIR", "data"))
-        resolved_backend = classifier_backend or os.environ.get("SIEVE_CLASSIFIER", "nli")
+        env = os.environ
+        tranco_env = env.get("TRANCO_PATH", "").strip()
         return cls(
-            data_dir=resolved_data,
-            certstream_url=os.environ.get("CERTSTREAM_URL", "ws://127.0.0.1:8080/"),
-            classifier_backend=resolved_backend,
-            nli_model_id=os.environ.get("NLI_MODEL_ID", "MoritzLaurer/bge-m3-zeroshot-v2.0"),
-            typesafe_api_key=os.environ.get("TYPESAFE_API_KEY", ""),
-            typesafe_base_url=os.environ.get("TYPESAFE_BASE_URL", "https://api.typesafe.ai/v1"),
-            deepseek_base_url=os.environ.get("DEEPSEEK_BASE_URL", "https://api.netra.ai/v1"),
-            deepseek_api_key=os.environ.get("DEEPSEEK_API_KEY", ""),
-            deepseek_model=os.environ.get("DEEPSEEK_MODEL", "deepseek-uncensored"),
+            data_dir=data_dir or Path(env.get("DATA_DIR", "data")),
+            profile=load_profile(profile_name or env.get("SIEVE_PROFILE", "default")),
+            certstream_url=env.get("CERTSTREAM_URL", "ws://127.0.0.1:8080/"),
+            classifier_backend=classifier_backend or env.get("SIEVE_CLASSIFIER", "nli"),
+            nli_model_id=env.get("NLI_MODEL_ID", "MoritzLaurer/bge-m3-zeroshot-v2.0"),
+            typesafe_api_key=env.get("TYPESAFE_API_KEY", ""),
+            typesafe_base_url=env.get("TYPESAFE_BASE_URL", "https://api.typesafe.ai/v1"),
+            enrich_base_url=env.get("ENRICH_BASE_URL", ""),
+            enrich_api_key=env.get("ENRICH_API_KEY", ""),
+            enrich_model=env.get("ENRICH_MODEL", ""),
+            tranco_path=tranco_path or (Path(tranco_env) if tranco_env else None),
+            tranco_drop_top=int(env.get("TRANCO_DROP_TOP", "50000")),
+            tranco_demote_top=int(env.get("TRANCO_DEMOTE_TOP", "1000000")),
             doh_enabled=doh_enabled,
         )

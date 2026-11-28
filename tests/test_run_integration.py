@@ -1,4 +1,4 @@
-"""End-to-end async pipeline integration test with mocked CrawlPool and stub classifier."""
+"""End-to-end async pipeline integration tests with mocked CrawlPool and stub classifier."""
 
 from __future__ import annotations
 
@@ -7,9 +7,9 @@ import json
 from collections.abc import Sequence
 from pathlib import Path
 
-from sieve.classify import ClassificationResult, ClassifyInput, detect_indonesian_targeting
+from sieve.classify import ClassificationResult, ClassifyInput, detect_language_hint
 from sieve.config import Settings
-from sieve.crawler import CrawlOutcome
+from sieve.crawler import CrawlOutcome, LiveTarget
 from sieve.export import export_batches
 from sieve.metrics import RunMetricsTracker
 from sieve.run import build_live_dashboard, run_pipeline
@@ -23,11 +23,12 @@ class _MockClassifier:
         results: list[ClassificationResult] = []
         for item in items:
             text = f"{item.title} {item.markdown}".lower()
-            cat = "judol" if "slot" in text or "gacor" in text else "benign"
+            cat = "gambling" if ("slot" in text or "casino" in text or "apuestas" in text) else "benign"
             results.append(
                 ClassificationResult(
                     category=cat,
-                    is_id_targeted=detect_indonesian_targeting(item.url, text),
+                    target_match=False,
+                    detected_lang=detect_language_hint(text),
                     confidence=0.92,
                     classifier_id=self.classifier_id,
                     latency_ms=5.0,
@@ -38,10 +39,10 @@ class _MockClassifier:
 
 def test_run_pipeline_end_to_end_and_export(tmp_path: Path, monkeypatch) -> None:
     seed_file = tmp_path / "seeds.txt"
-    seed_file.write_text("https://slot1.xyz\nhttps://news-ok.id\n", encoding="utf-8")
+    seed_file.write_text("https://royalspin1.xyz\nhttps://bbc-news-ok.org\n", encoding="utf-8")
 
     async def fake_prefilter(records: Sequence[UrlRecord], **_: object):
-        return list(records), []
+        return [LiveTarget(r, "93.184.216.34") for r in records], []
 
     class _MockPool:
         def __init__(self, **_: object) -> None:
@@ -53,58 +54,49 @@ def test_run_pipeline_end_to_end_and_export(tmp_path: Path, monkeypatch) -> None
         async def __aexit__(self, *_: object) -> None:
             return None
 
-        async def crawl_batch(self, records: Sequence[UrlRecord]) -> list[CrawlOutcome]:
-            outcomes: list[CrawlOutcome] = []
-            for rec in records:
-                if "slot1" in rec.canonical_key:
-                    outcomes.append(
-                        CrawlOutcome(
-                            canonical_key=rec.canonical_key,
-                            canonical_hash=rec.canonical_hash,
-                            raw_url=rec.raw_url,
-                            source=rec.source,
-                            status="crawled",
-                            http_status=200,
-                            headers={},
-                            title="Slot1 Gacor",
-                            markdown="Deposit QRIS slot gacor maxwin",
-                            outbound_links=["https://mirror-slot2.vip/daftar"],
-                            latency_ms=100.0,
-                        )
-                    )
-                elif "mirror-slot2" in rec.canonical_key:
-                    outcomes.append(
-                        CrawlOutcome(
-                            canonical_key=rec.canonical_key,
-                            canonical_hash=rec.canonical_hash,
-                            raw_url=rec.raw_url,
-                            source=rec.source,
-                            status="crawled",
-                            http_status=200,
-                            headers={},
-                            title="Mirror Slot2",
-                            markdown="Slot gacor bonus new member",
-                            outbound_links=[],
-                            latency_ms=110.0,
-                        )
-                    )
-                else:
-                    outcomes.append(
-                        CrawlOutcome(
-                            canonical_key=rec.canonical_key,
-                            canonical_hash=rec.canonical_hash,
-                            raw_url=rec.raw_url,
-                            source=rec.source,
-                            status="crawled",
-                            http_status=200,
-                            headers={},
-                            title="Berita Terkini",
-                            markdown="Laporan ekonomi kuartal ini",
-                            outbound_links=[],
-                            latency_ms=90.0,
-                        )
-                    )
-            return outcomes
+        async def crawl_one(self, target: LiveTarget) -> CrawlOutcome:
+            rec = target.record
+            if "royalspin1" in rec.canonical_key:
+                return CrawlOutcome(
+                    canonical_key=rec.canonical_key,
+                    canonical_hash=rec.canonical_hash,
+                    raw_url=rec.raw_url,
+                    source=rec.source,
+                    status="crawled",
+                    http_status=200,
+                    headers={},
+                    title="RoyalSpin Casino",
+                    markdown="Play real money slots and live roulette",
+                    outbound_links=["https://mirror-casino2.vip/signup"],
+                    latency_ms=100.0,
+                )
+            if "mirror-casino2" in rec.canonical_key:
+                return CrawlOutcome(
+                    canonical_key=rec.canonical_key,
+                    canonical_hash=rec.canonical_hash,
+                    raw_url=rec.raw_url,
+                    source=rec.source,
+                    status="crawled",
+                    http_status=200,
+                    headers={},
+                    title="Mirror Casino2",
+                    markdown="Apuestas deportivas y tragamonedas gratis",
+                    outbound_links=[],
+                    latency_ms=110.0,
+                )
+            return CrawlOutcome(
+                canonical_key=rec.canonical_key,
+                canonical_hash=rec.canonical_hash,
+                raw_url=rec.raw_url,
+                source=rec.source,
+                status="crawled",
+                http_status=200,
+                headers={},
+                title="World News",
+                markdown="Quarterly economic report from central bank",
+                outbound_links=[],
+                latency_ms=90.0,
+            )
 
     monkeypatch.setattr("sieve.run.prefilter_live_targets", fake_prefilter)
     monkeypatch.setattr("sieve.run.CrawlPool", _MockPool)
@@ -115,7 +107,7 @@ def test_run_pipeline_end_to_end_and_export(tmp_path: Path, monkeypatch) -> None
             settings=settings,
             classifier=_MockClassifier(),
             seed_files=[seed_file],
-            max_batches=2,
+            max_batches=3,
             batch_size=10,
         )
     )
@@ -129,7 +121,7 @@ def test_run_pipeline_end_to_end_and_export(tmp_path: Path, monkeypatch) -> None
             store,
             exports_root=settings.exports_dir,
             min_confidence=0.70,
-            run_date="2026-11-26",
+            run_date="2026-11-28",
         )
         assert exported["exported_count"] == 2
 
@@ -147,15 +139,16 @@ def test_rich_live_dashboard_renders(tmp_path: Path) -> None:
         runs_dir=settings.runs_dir,
         run_id="run-ui-test",
         mode="ctlog",
-        dns_mode="isp",
+        dns_mode="system",
         classifier_id="bge-m3-zeroshot-v2.0",
     )
     tracker.inc("ct_scanned", 500)
     tracker.inc("discovered", 12)
     tracker.record_hit(
-        canonical_key="slot88.xyz",
-        category="judol",
-        is_id_targeted=True,
+        canonical_key="royalspin.bet",
+        category="gambling",
+        target_match=False,
+        detected_lang="en",
         confidence=0.95,
     )
     dash = build_live_dashboard(tracker, settings=settings, queued_count=4)
@@ -163,55 +156,5 @@ def test_rich_live_dashboard_renders(tmp_path: Path) -> None:
     console.print(dash)
     rendered = console.export_text()
     assert "domain-sieve" in rendered
-    assert "slot88.xyz" in rendered
-    assert "judol" in rendered
-
-
-def test_run_pipeline_continuous_crawl_one_workers(tmp_path: Path, monkeypatch) -> None:
-    seed_file = tmp_path / "seeds.txt"
-    seed_file.write_text("https://slot1.xyz\nhttps://news-ok.id\n", encoding="utf-8")
-
-    async def fake_prefilter(records: Sequence[UrlRecord], **_: object):
-        return list(records), []
-
-    class _StreamingMockPool:
-        def __init__(self, **_: object) -> None:
-            pass
-
-        async def __aenter__(self) -> _StreamingMockPool:
-            return self
-
-        async def __aexit__(self, *_: object) -> None:
-            return None
-
-        async def crawl_one(self, rec: UrlRecord) -> CrawlOutcome:
-            is_slot = "slot1" in rec.canonical_key
-            return CrawlOutcome(
-                canonical_key=rec.canonical_key,
-                canonical_hash=rec.canonical_hash,
-                raw_url=rec.raw_url,
-                source=rec.source,
-                status="crawled",
-                http_status=200,
-                headers={},
-                title="Slot1 Gacor" if is_slot else "Berita Terkini",
-                markdown="Deposit QRIS slot gacor maxwin" if is_slot else "Berita ekonomi hari ini",
-                outbound_links=[],
-                latency_ms=40.0,
-            )
-
-    monkeypatch.setattr("sieve.run.prefilter_live_targets", fake_prefilter)
-    monkeypatch.setattr("sieve.run.CrawlPool", _StreamingMockPool)
-
-    settings = Settings.from_env(data_dir=tmp_path / "data")
-    counts = asyncio.run(
-        run_pipeline(
-            settings=settings,
-            classifier=_MockClassifier(),
-            seed_files=[seed_file],
-            batch_size=10,
-        )
-    )
-    assert counts["crawled"] == 2
-    assert counts["classified"] == 1
-    assert counts["benign"] == 1
+    assert "royalspin.bet" in rendered
+    assert "gambling" in rendered
