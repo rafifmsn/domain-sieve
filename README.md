@@ -45,7 +45,7 @@ flowchart LR
 
 ![Evaluation and Throughput Summary](docs/assets/eval_benchmark.png)
 
-Throughput and footprint were measured on a single CUDA-enabled machine (15 GiB RAM, 6 GB VRAM RTX 3050, 12-thread AMD Ryzen 5 6600H).
+Measured on a single laptop (Ryzen 5 6600H, RTX 3050 6 GB, 15 GiB RAM).
 Details on module boundaries, TOML profiles, and architectural trade-offs live in [docs/architecture.md](docs/architecture.md) and [docs/decisions.md](docs/decisions.md).
 
 ## Quickstart
