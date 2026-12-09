@@ -18,7 +18,7 @@
 </p>
 
 <p align="center">
-  A single-node, language-agnostic pipeline for discovering, rendering, and classifying web-abuse domains. It ingests Static/Tiled and RFC 6962 Certificate Transparency (CT) logs, filters candidates through TOML profiles and PaaS-exempt Tranco tiers, renders live hosts in an asset-aborted Chromium pool (<code>crawl4ai</code>) with per-IP concurrency caps, classifies pages across <code>gambling</code>, <code>predatory_loans</code>, <code>phishing_scam</code>, <code>explicit_adult</code>, and <code>other_illegal</code> via FP16 zero-shot NLI (<code>MoritzLaurer/bge-m3-zeroshot-v2.0</code>), and emits structured SQLite, JSONL, CSV, and batch outputs.
+  A single-node, language-agnostic pipeline for discovering, rendering, and classifying web-abuse domains. It ingests Static/Tiled and RFC 6962 Certificate Transparency (CT) logs, filters candidates through TOML profiles and PaaS-exempt Tranco tiers, renders live hosts in an asset-aborted Chromium pool (<code>crawl4ai</code>) with per-IP concurrency caps, classifies pages across <code>gambling</code>, <code>predatory_loans</code>, <code>phishing_scam</code>, <code>explicit_adult</code>, <code>other_illegal</code> via FP16 zero-shot NLI (<code>MoritzLaurer/bge-m3-zeroshot-v2.0</code>), and emits structured SQLite, JSONL, CSV, & batch outputs.
 </p>
 
 <p align="center">
@@ -30,7 +30,7 @@
 
 ## Motivation
 
-Server-scale OSINT and threat platforms evaluated in [repo-analysis.html](repo-analysis.html) rely on heavy multi-container stacks (Elasticsearch, Neo4j, Redis, RabbitMQ, MinIO) that overtax single-machine memory while missing modern Static/Tiled CT logs and deterministic URL canonicalization.
+Server-scale OSINT and threat platforms evaluated in [docs/repo-analysis.md](docs/repo-analysis.md) rely on heavy multi-container stacks (Elasticsearch, Neo4j, Redis, RabbitMQ, MinIO) that overtax single-machine memory while missing modern Static/Tiled CT logs and deterministic URL canonicalization.
 `domain-sieve` replaces distributed broker overhead and brittle raw-HTTP pre-fetches with one self-contained Python pipeline optimized for zero-network triage, continuous browser concurrency, and verifiable per-run telemetry.
 
 ## Architecture Overview
