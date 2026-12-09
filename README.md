@@ -18,7 +18,7 @@
 </p>
 
 <p align="center">
-  A single-node, language-agnostic pipeline for discovering, rendering, and classifying web-abuse domains. It ingests Static/Tiled and RFC 6962 Certificate Transparency (CT) logs, filters candidates through TOML profiles and PaaS-exempt Tranco tiers, renders live hosts in an asset-aborted Chromium pool (<code>crawl4ai</code>) with per-IP concurrency caps, classifies pages across <code>gambling</code>, <code>predatory_loans</code>, <code>phishing_scam</code>, <code>explicit_adult</code>, <code>other_illegal</code> via FP16 zero-shot NLI (<code>MoritzLaurer/bge-m3-zeroshot-v2.0</code>), and emits structured SQLite, JSONL, CSV, & batch outputs.
+  A single-node, language-agnostic pipeline for discovering, rendering, and classifying web-abuse domains. It ingests Static/Tiled and RFC 6962 Certificate Transparency (CT) logs, filters candidates through TOML profiles and PaaS-exempt Tranco tiers, renders live hosts in an asset-aborted Chromium pool (<code>crawl4ai</code>) with per-IP concurrency caps, classifies pages across <code>gambling</code>, <code>predatory_loans</code>, <code>phishing_scam</code>, <code>explicit_adult</code>, <code>other_illegal</code> via FP16 zero-shot NLI (<code>MoritzLaurer/bge-m3-zeroshot-v2.0</code>), emits structured SQLite, JSONL, CSV, & batch outputs.
 </p>
 
 <p align="center">
